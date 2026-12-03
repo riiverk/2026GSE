@@ -230,6 +230,8 @@ void Renderer::Initialize(int windowSizeX, int windowSizeY)
 	m_Fonts[FONT_SMALL].Create(15, false, &m_Atlas);
 	m_Fonts[FONT_BODY].Create(19, false, &m_Atlas);
 	m_Fonts[FONT_TITLE].Create(30, true, &m_Atlas);
+	m_Fonts[FONT_LARGE].Create(42, true, &m_Atlas);
+	m_Fonts[FONT_HUGE].Create(72, true, &m_Atlas);
 
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

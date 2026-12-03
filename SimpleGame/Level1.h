@@ -24,6 +24,9 @@ namespace Level1
 	void SetKey(unsigned char key, bool down);
 	void KeyPressed(unsigned char key);
 
+	// 2막 끝 — 재료를 모으고 우두머리를 잡은 뒤 북쪽 길 표지에 닿았다
+	bool IsComplete();
+
 	// 모니터 (Tools/monitor.html) — 열린 "maps" 배열에 이 맵 객체를 붙인다
 	void WriteMonitorMap(JsonWriter& w, bool active);
 }

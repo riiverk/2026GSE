@@ -11,6 +11,10 @@
 #
 # 프레임마다 투명 테두리를 잘라내고 (ox, oy) = 잘린 사각형 좌상단 - 피벗 을 적는다.
 # 프레임 사이 여백 4px — 밉맵 레벨 2 까지 이웃 프레임이 번지지 않는다.
+#
+# renders/ 는 커밋하지 않는다. 그래서 renders/<에셋> 이 없는 에셋은 지금의 아틀라스
+# (OUT 의 sprites.txt / .png / _n.png) 에서 프레임을 그대로 잘라 와 다시 넣는다.
+# 새 에셋 하나만 구운 뒤에도 전부를 다시 굽지 않고 아틀라스를 갱신할 수 있다.
 # -----------------------------------------------------------------------------
 import os, sys, json
 import numpy as np
@@ -26,7 +30,7 @@ DIRS = ['s', 'se', 'e', 'ne', 'n']
 # 아틀라스에 넣는 순서 (sprites.txt 순서). 엔진은 이름으로 찾으므로 순서는 자유
 ORDER = ['rino', 'rino_ladle', 'tartu', 'tomatoma', 'potato', 'bean', 'mush', 'boar', 'lakedeer',
 	'villager', 'villager_cloth', 'villager_hat', 'house', 'landmarks', 'tree', 'pot', 'dish',
-	'items', 'props']
+	'items', 'props', 'honeybird', 'finale']
 
 
 def load(path):
@@ -57,11 +61,100 @@ def add_frame(asset_dir, base, pivot):
 	return fr
 
 
+# ---- 기존 아틀라스 읽기 (렌더가 없는 에셋을 회수할 때) ----
+old_blocks = []   # (kind, header, frames) — 원래 순서
+old_col = old_nrm = None
+
+
+def read_old_atlas():
+	global old_col, old_nrm
+	tp = os.path.join(OUT, 'sprites.txt')
+	if not os.path.exists(tp):
+		return
+	old_col = load(os.path.join(OUT, 'sprites.png'))
+	npth = os.path.join(OUT, 'sprites_n.png')
+	old_nrm = load(npth) if os.path.exists(npth) else None
+	cur = None
+	for line in open(tp, encoding='utf-8'):
+		t = line.split()
+		if not t or t[0].startswith('#'):
+			continue
+		if t[0] == 'anim':
+			cur = ['anim', (t[1], int(t[2]), int(t[3]), float(t[4]), int(t[5]), int(t[6])), []]
+			old_blocks.append(cur)
+		elif t[0] == 'sprite':
+			cur = ['sprite', (t[1], int(t[2])), []]
+			old_blocks.append(cur)
+		elif t[0] == 'f' and cur is not None:
+			x, y, w, h, ox, oy = (int(v) for v in t[1:7])
+			fr = dict(x0=x, y0=y, w=w, h=h, ox=ox, oy=oy)
+			if len(t) >= 9:
+				fr['anchor'] = (int(t[7]), int(t[8]))
+			cur[2].append(fr)
+
+
+def old_asset_of(name):
+	# 블록 이름 -> 에셋 폴더 이름. 애니메이션은 "<에셋>.<동작>", 정적은 이름 접두어로 판단
+	return name.split('.')[0]
+
+
+read_old_atlas()
+
+# 정적 스프라이트가 어느 에셋(폴더)에 속했는지 — 폴더 이름과 스프라이트 이름이 다른 것
+STATIC_OWNER = {}
+for nm in ('house_tavern', 'house_inn', 'house_guild', 'mill', 'house_manor'):
+	STATIC_OWNER[nm] = 'landmarks'
+for nm in ('pot_hearth', 'pot_cauldron'):
+	STATIC_OWNER[nm] = 'pot'
+for nm in ('dish_icon', 'dish_closeup'):
+	STATIC_OWNER[nm] = 'dish'
+for nm in ('item_berry', 'item_meat', 'item_core'):
+	STATIC_OWNER[nm] = 'items'
+
+
+def owner_of_static(nm):
+	if nm in STATIC_OWNER:
+		return STATIC_OWNER[nm]
+	if nm.startswith('guild_flag_') or nm.startswith('mill_blades_'):
+		return 'landmarks'
+	if nm.startswith('villager_hat'):
+		return 'villager_hat'
+	if nm in ('house', 'tree'):
+		return nm
+	return 'props'
+
+
+def recover(asset):
+	"""renders/<asset> 가 없을 때 기존 아틀라스에서 이 에셋의 블록을 회수한다."""
+	n = 0
+	for kind, hdr, fl in old_blocks:
+		owner = old_asset_of(hdr[0]) if kind == 'anim' else owner_of_static(hdr[0])
+		if owner != asset:
+			continue
+		nfl = []
+		for f in fl:
+			c = old_col[f['y0']:f['y0'] + f['h'], f['x0']:f['x0'] + f['w']]
+			if old_nrm is not None:
+				nn = old_nrm[f['y0']:f['y0'] + f['h'], f['x0']:f['x0'] + f['w']]
+			else:
+				nn = np.zeros_like(c)
+				nn[..., 0] = 128; nn[..., 1] = 128; nn[..., 2] = 255; nn[..., 3] = c[..., 3]
+			fr = dict(name=hdr[0], c=c, n=nn, ox=f['ox'], oy=f['oy'], w=f['w'], h=f['h'])
+			if 'anchor' in f:
+				fr['anchor'] = f['anchor']
+			frames.append(fr)
+			nfl.append(fr)
+		blocks.append((kind, tuple(hdr), nfl))
+		n += 1
+	return n
+
+
 for asset in ORDER:
 	d = os.path.join(RENDERS, asset)
 	mp = os.path.join(d, 'meta.json')
 	if not os.path.exists(mp):
-		print('skip (no meta):', asset)
+		got = recover(asset) if old_blocks else 0
+		print('recovered from atlas:' if got else 'skip (no meta):', asset, got or '')
 		continue
 	meta = json.load(open(mp))
 	scale = meta['scale']

@@ -15,6 +15,7 @@
 #include "Profiler.h"
 #include "JsonWriter.h"
 #include "SpriteAtlas.h"
+#include "Cast.h"
 
 // =============================================================================
 // 레벨 1 — 사냥터
@@ -308,6 +309,11 @@ public:
 	float chargeY;
 	float atkCd;
 
+	// 우두머리 (2막 목표). 크기·체력·접촉 피해가 따로다
+	bool  boss;
+	float sizeMul;
+	int   maxHp;
+
 protected:
 	virtual void OnUpdate(float dt);
 	virtual void OnRender(const RenderContext& rc, float sx, float sy);
@@ -424,6 +430,38 @@ public:
 	int   species;
 	float t;
 	float dirX, dirY;
+	float size;        // 우두머리는 크게
+
+protected:
+	virtual void OnUpdate(float dt);
+	virtual void OnRender(const RenderContext& rc, float sx, float sy);
+};
+
+// 라이벌 레오 — 협회 수석 견습. 2막 처음과 우두머리를 잡은 뒤에 나타나
+// 몇 마디 하고 떠난다. 그리는 것은 Cast::DrawVillager (주민 스프라이트 + 붉은 옷)
+class RivalActor : public Actor
+{
+public:
+	RivalActor(float x, float y);
+
+	float faceX, faceY;
+	float phase;
+	bool  leaving;
+	float leaveX, leaveY;   // 떠나는 방향 (단위 벡터)
+	float leaveT;
+
+protected:
+	virtual void OnUpdate(float dt);
+	virtual void OnRender(const RenderContext& rc, float sx, float sy);
+};
+
+// 2막의 출구 — 우두머리를 잡고 재료를 다 모으면 나타나는 북쪽 길 표지
+class ExitActor : public Actor
+{
+public:
+	ExitActor(float x, float y);
+
+	float t;
 
 protected:
 	virtual void OnUpdate(float dt);
@@ -468,6 +506,59 @@ static Actor*       g_MonGroup  = 0;
 static Actor*       g_DropGroup = 0;
 static Actor*       g_FxGroup   = 0;
 static Actor*       g_TextGroup = 0;
+static Actor*       g_StoryGroup = 0;   // 라이벌, 출구
+
+// ---- 2막 진행 ----------------------------------------------------------------
+// 재료(열매·등심)를 모으고, 숲 가장 깊은 방의 우두머리를 잡으면 출구가 열린다.
+// 두 목표는 순서가 없다. 우두머리를 먼저 잡아도 된다
+static const int GOAL_BERRY = 4;
+static const int GOAL_MEAT  = 3;
+static const int BOSS_HP    = 260;
+static const int BOSS_HIT   = 14;
+static const float BOSS_SIZE = 1.75f;
+
+static bool  g_Gathered;
+static bool  g_BossCaught;
+static bool  g_ExitOpen;
+static bool  g_Complete;
+static float g_BossHomeX, g_BossHomeY;
+static float g_ExitX, g_ExitY;
+
+struct LineL1
+{
+	const wchar_t* who;
+	const wchar_t* l1;
+	const wchar_t* l2;
+};
+static std::vector<LineL1> g_Lines;
+static size_t g_LineIdx;
+static int    g_AfterDialog;   // 대사가 끝나면 할 일 (AfterDialog 열거)
+
+enum AfterDialog { AD_NONE = 0, AD_RIVAL_LEAVE, AD_OPEN_EXIT };
+
+static void Say(const wchar_t* who, const wchar_t* l1, const wchar_t* l2 = 0)
+{
+	LineL1 l = { who, l1, l2 };
+	g_Lines.push_back(l);
+}
+
+static bool DialogOpen()
+{
+	return g_LineIdx < g_Lines.size();
+}
+
+static RivalActor* FindRival()
+{
+	if (!g_StoryGroup) return 0;
+	const std::vector<Actor*>& ch = g_StoryGroup->GetChildren();
+	for (size_t i = 0; i < ch.size(); ++i)
+	{
+		if (ch[i]->IsDestroyed()) continue;
+		RivalActor* r = dynamic_cast<RivalActor*>(ch[i]);
+		if (r) return r;
+	}
+	return 0;
+}
 
 // ---- 블렌더 스프라이트 (Art/scripts). 아틀라스는 Game::Init 이 읽어 올린다 ----
 // 하나라도 없으면 그 개체만 예전 SDF 모델로 그린다
@@ -931,6 +1022,7 @@ void Reset(unsigned int seed)
 	g_MonGroup  = g_Scene.CreateGroup();
 	g_DropGroup = g_Scene.CreateGroup();
 	g_FxGroup   = g_Scene.CreateGroup();
+	g_StoryGroup = g_Scene.CreateGroup();
 	g_TextGroup = g_Scene.CreateGroup();
 
 	for (int y = 0; y < MAP_H; ++y)
@@ -959,6 +1051,75 @@ void Reset(unsigned int seed)
 	PlaceProps();
 	for (int s = 0; s < SP_COUNT; ++s) g_MonSpawned[s] = 0;
 	SpawnMonsters();
+
+	// ---- 우두머리: 시작 방에서 가장 먼 방 한가운데 ----
+	{
+		int best = 0;
+		float bestD = -1.0f;
+		float s0x = (float)sx, s0y = (float)sy;
+		for (size_t i = 1; i < g_Rooms.size(); ++i)
+		{
+			float cx = g_Rooms[i].x + g_Rooms[i].w * 0.5f;
+			float cy = g_Rooms[i].y + g_Rooms[i].h * 0.5f;
+			float d = (cx - s0x) * (cx - s0x) + (cy - s0y) * (cy - s0y);
+			if (d > bestD && !IsSolid(cx, cy)) { bestD = d; best = (int)i; }
+		}
+		float bx = sx + 6.5f, by = sy + 6.5f;
+		if (!g_Rooms.empty())
+		{
+			bx = g_Rooms[best].x + g_Rooms[best].w * 0.5f;
+			by = g_Rooms[best].y + g_Rooms[best].h * 0.5f;
+		}
+		// 우두머리 방의 졸개는 비운다. 혼자 지키게 해야 싸움이 읽힌다
+		const std::vector<Actor*>& mons = g_MonGroup->GetChildren();
+		for (size_t i = 0; i < mons.size(); ++i)
+		{
+			float dx = mons[i]->GetX() - bx, dy = mons[i]->GetY() - by;
+			if (dx * dx + dy * dy < 16.0f) mons[i]->Destroy();
+		}
+		MonsterActor* boss = new MonsterActor(SP_BOAR, bx, by);
+		boss->boss = true;
+		boss->sizeMul = BOSS_SIZE;
+		boss->maxHp = BOSS_HP;
+		boss->hp = BOSS_HP;
+		g_MonGroup->AddChild(boss);
+		g_BossHomeX = bx;
+		g_BossHomeY = by;
+		// 출구는 우두머리 자리에서 시작 방 반대쪽으로 몇 걸음. 잡자마자 밟히지 않게
+		{
+			float dx = bx - (sx + 0.5f), dy = by - (sy + 0.5f);
+			float dl = sqrtf(dx * dx + dy * dy);
+			if (dl < 0.01f) { dx = 1.0f; dy = 0.0f; dl = 1.0f; }
+			dx /= dl; dy /= dl;
+			g_ExitX = bx; g_ExitY = by;
+			for (float k = 3.5f; k > 0.4f; k -= 0.5f)
+			{
+				if (!IsSolid(bx + dx * k, by + dy * k)) { g_ExitX = bx + dx * k; g_ExitY = by + dy * k; break; }
+			}
+		}
+	}
+
+	g_Gathered = false;
+	g_BossCaught = false;
+	g_ExitOpen = false;
+	g_Complete = false;
+	g_Lines.clear();
+	g_LineIdx = 0;
+	g_AfterDialog = AD_NONE;
+
+	// ---- 라이벌 레오, 시작하자마자 ----
+	{
+		float rx = sx + 0.5f + 1.4f, ry = sy + 0.5f + 0.6f;
+		if (IsSolid(rx, ry)) { rx = sx + 0.5f - 1.2f; ry = sy + 0.5f + 1.0f; }
+		if (IsSolid(rx, ry)) { rx = sx + 0.5f; ry = sy + 1.6f; }
+		g_StoryGroup->AddChild(new RivalActor(rx, ry));
+		Say(L"레오", L"견습 허가증 받았다며? 시골 식당집 꼬마가.");
+		Say(L"레오", L"이 숲 가장 안쪽에 알밤멧돼지 우두머리가 있다.",
+			L"협회 수석 견습이 누군지, 그 녀석으로 보여 주지.");
+		Say(L"리노", L"...난 재료만 있으면 돼. 열매랑 등심.");
+		Say(L"레오", L"재료? 하. 요리는 이기려고 하는 거다. 먼저 간다.");
+		g_AfterDialog = AD_RIVAL_LEAVE;
+	}
 
 	// 플레이어 — 스탯과 경험치는 유지하지 않고 레벨마다 새로 시작한다.
 	// 스탯 초기값은 생성자가 잡는다
@@ -1025,7 +1186,8 @@ MonsterActor::MonsterActor(int species_, float x, float y)
 	hp(g_Species[species_].maxHp),
 	hurtFlash(0.0f), knockX(0.0f), knockY(0.0f),
 	state(MS_WANDER), stateT(0.0f), chargeX(0.0f), chargeY(0.0f),
-	atkCd(RandF() * 0.8f)
+	atkCd(RandF() * 0.8f),
+	boss(false), sizeMul(1.0f), maxHp(g_Species[species_].maxHp)
 {
 	static const ActorProfile prof = SceneGraph::RegisterActorProfile("monster");
 	SetProfile(prof);
@@ -1043,12 +1205,31 @@ DropActor::DropActor(int kind_, float x, float y)
 }
 
 CatchFxActor::CatchFxActor(int species_, float x, float y, float dirX_, float dirY_)
-	: species(species_), t(0.0f), dirX(dirX_), dirY(dirY_)
+	: species(species_), t(0.0f), dirX(dirX_), dirY(dirY_), size(1.0f)
 {
 	static const ActorProfile prof = SceneGraph::RegisterActorProfile("catch_fx");
 	SetProfile(prof);
 	SetPosition(x, y);
 	SetBounds(70.0f, 70.0f, 110.0f, 30.0f);
+}
+
+RivalActor::RivalActor(float x, float y)
+	: faceX(-1.0f), faceY(0.0f), phase(0.0f), leaving(false), leaveX(1.0f), leaveY(0.0f),
+	leaveT(0.0f)
+{
+	static const ActorProfile prof = SceneGraph::RegisterActorProfile("rival");
+	SetProfile(prof);
+	SetPosition(x, y);
+	SetBounds(60.0f, 60.0f, 120.0f, 20.0f);
+}
+
+ExitActor::ExitActor(float x, float y)
+	: t(0.0f)
+{
+	static const ActorProfile prof = SceneGraph::RegisterActorProfile("exit");
+	SetProfile(prof);
+	SetPosition(x, y);
+	SetBounds(90.0f, 90.0f, 160.0f, 40.0f);
 }
 
 PlayerActor::PlayerActor()
@@ -1122,6 +1303,36 @@ static void DropLoot(const MonsterActor& m)
 	}
 }
 
+// 우두머리를 잡았다 — 미식핵 셋, 레오가 다시 나타나고, 둥지에서 쪽지가 나온다
+static void OnBossCaught(const MonsterActor& m)
+{
+	g_BossCaught = true;
+	for (int i = 0; i < 3; ++i)
+	{
+		float a = i * 2.094f;
+		g_DropGroup->AddChild(new DropActor(IK_CORE, m.GetX() + cosf(a) * 0.6f,
+			m.GetY() + sinf(a) * 0.6f));
+	}
+	AddText(m.GetX(), m.GetY() - 0.4f, L"우두머리 포획!", Col(1.0f, 0.88f, 0.45f));
+
+	float rx = g_Player->GetX() - 1.5f, ry = g_Player->GetY() + 0.4f;
+	if (IsSolid(rx, ry)) { rx = g_Player->GetX() + 1.2f; ry = g_Player->GetY() - 1.0f; }
+	if (IsSolid(rx, ry)) { rx = g_Player->GetX(); ry = g_Player->GetY() + 1.3f; }
+	g_StoryGroup->AddChild(new RivalActor(rx, ry));
+
+	g_Lines.clear();
+	g_LineIdx = 0;
+	Say(0, L"쓰러진 우두머리가 빛이 되어 흩어진다.", L"숨을 고르고, 받아내고, 고맙다고 말한다.");
+	Say(L"레오", L"...내가 두 번이나 놓친 녀석을, 네가?");
+	Say(L"레오", L"하나만 묻자. 넌 왜 요리하냐. 이기려고? 협회 인정 받으려고?");
+	Say(L"리노", L"다시 먹고 싶은 맛이 있어서.", L"어머니가 딱 한 번 만들어 준 거. 이름도 몰라.");
+	Say(L"레오", L"...그게 다야?");
+	Say(L"레오", L"이상한 녀석. ...이상하게, 그 말이 안 잊히겠군.");
+	Say(0, L"우두머리가 지키던 덤불 속에 낡은 쪽지가 끼어 있었다.",
+		L"「북부 숲의 오스카에게. — 엘레나」  어머니의 글씨다.");
+	g_AfterDialog = AD_RIVAL_LEAVE;
+}
+
 static void DoAttackHit()
 {
 	const PlayerActor& p = *g_Player;
@@ -1168,10 +1379,15 @@ static void DoAttackHit()
 		{
 			m.Destroy();
 			if (MonSpriteReady(m.species) && g_LSpr.monCaught[m.species] >= 0)
-				g_FxGroup->AddChild(new CatchFxActor(m.species, m.GetX(), m.GetY(), m.dirX, m.dirY));
+			{
+				CatchFxActor* fx = new CatchFxActor(m.species, m.GetX(), m.GetY(), m.dirX, m.dirY);
+				fx->size = m.sizeMul;
+				g_FxGroup->AddChild(fx);
+			}
 			g_Kills++;
-			GainXp(g_Species[m.species].xp);
+			GainXp(g_Species[m.species].xp * (m.boss ? 6 : 1));
 			DropLoot(m);
+			if (m.boss) OnBossCaught(m);
 		}
 	}
 
@@ -1468,7 +1684,8 @@ void MonsterActor::OnUpdate(float dt)
 			// 따라붙어 비비는 모양이 된다.
 			mvx = chargeX * BOAR_CHARGE_SPEED;
 			mvy = chargeY * BOAR_CHARGE_SPEED;
-			if (pd < 1.0f) HurtPlayer(si.contactDamage);
+			if (pd < (boss ? 1.0f + (sizeMul - 1.0f) * 0.6f : 1.0f))
+				HurtPlayer(boss ? BOSS_HIT : si.contactDamage);
 			if (stateT >= BOAR_CHARGE_T)
 			{
 				// 쿨다운에 편차를 준다. 고정값이면 한 번 동기화된 무리가
@@ -1664,6 +1881,34 @@ void DropActor::OnUpdate(float dt)
 	}
 }
 
+void RivalActor::OnUpdate(float dt)
+{
+	phase += dt * (leaving ? 9.5f : 1.6f);
+	if (!leaving)
+	{
+		// 리노 쪽을 본다
+		float dx = g_Player->GetX() - GetX(), dy = g_Player->GetY() - GetY();
+		if (dx * dx + dy * dy > 0.01f) { faceX = dx; faceY = dy; }
+		return;
+	}
+	leaveT += dt;
+	faceX = leaveX;
+	faceY = leaveY;
+	float step = 3.6f * dt;
+	float nx = GetX() + leaveX * step, ny = GetY() + leaveY * step;
+	// 벽에 막히면 그냥 그 자리에서 사라진다 (숲 속으로)
+	if (!IsSolid(nx, GetY())) SetX(nx);
+	if (!IsSolid(GetX(), ny)) SetY(ny);
+	if (leaveT > 2.4f) Destroy();
+}
+
+void ExitActor::OnUpdate(float dt)
+{
+	t += dt;
+	float dx = g_Player->GetX() - GetX(), dy = g_Player->GetY() - GetY();
+	if (dx * dx + dy * dy < 0.9f * 0.9f && !DialogOpen()) g_Complete = true;
+}
+
 void CatchFxActor::OnUpdate(float dt)
 {
 	t += dt;
@@ -1685,7 +1930,25 @@ void Update(float dt)
 	PROFILE_SCOPE("level1.update");
 
 	g_Time += dt;
-	g_Scene.Update(dt);
+	// 대사 중에는 세계가 멈춘다 (튜토리얼과 같은 규칙)
+	if (!DialogOpen()) g_Scene.Update(dt);
+
+	// ---- 2막 목표 ----
+	if (!g_Gathered && g_Player->bag[IK_BERRY] >= GOAL_BERRY && g_Player->bag[IK_MEAT] >= GOAL_MEAT)
+	{
+		g_Gathered = true;
+		if (!g_BossCaught)
+		{
+			Say(0, L"여정에 쓸 재료는 넉넉하다.",
+				L"그런데 숲 안쪽에서 낮은 울음소리가 들린다. 레오가 말한 우두머리다.");
+		}
+	}
+	if (g_Gathered && g_BossCaught && !g_ExitOpen && !DialogOpen())
+	{
+		g_ExitOpen = true;
+		g_StoryGroup->AddChild(new ExitActor(g_ExitX, g_ExitY));
+		Say(0, L"쪽지가 가리키는 곳은 북쪽. 사냥터 끝에 북쪽으로 난 길이 보인다.");
+	}
 
 	PROFILE_GAUGE("level1.monsters_alive", g_MonGroup->GetChildren().size());
 	PROFILE_GAUGE("level1.drops", g_DropGroup->GetChildren().size());
@@ -1697,9 +1960,47 @@ void SetKey(unsigned char key, bool down)
 	g_Key[key] = down;
 }
 
+static void AdvanceDialog()
+{
+	if (!DialogOpen()) return;
+	++g_LineIdx;
+	if (DialogOpen()) return;
+
+	// 마지막 줄을 넘겼다
+	g_Lines.clear();
+	g_LineIdx = 0;
+	if (g_AfterDialog == AD_RIVAL_LEAVE)
+	{
+		RivalActor* r = FindRival();
+		if (r)
+		{
+			// 우두머리 쪽으로 (처음), 또는 아무 데로나 (나중) 걸어 나간다
+			float dx = g_BossHomeX - r->GetX(), dy = g_BossHomeY - r->GetY();
+			if (g_BossCaught) { dx = r->GetX() - g_Player->GetX(); dy = r->GetY() - g_Player->GetY(); }
+			float l = sqrtf(dx * dx + dy * dy);
+			if (l < 0.01f) { dx = 1.0f; dy = 0.0f; l = 1.0f; }
+			r->leaveX = dx / l;
+			r->leaveY = dy / l;
+			r->leaving = true;
+		}
+	}
+	g_AfterDialog = AD_NONE;
+}
+
+bool IsComplete()
+{
+	return g_Complete;
+}
+
 void KeyPressed(unsigned char key)
 {
 	PlayerActor& p = *g_Player;
+
+	if (DialogOpen())
+	{
+		if (key == ' ' || key == 'e' || key == 'E' || key == 13) AdvanceDialog();
+		return;
+	}
 
 	if (key == ' ' || key == 'e' || key == 'E')
 	{
@@ -1717,7 +2018,6 @@ void KeyPressed(unsigned char key)
 	else if (key == '1') SpendStat(0);
 	else if (key == '2') SpendStat(1);
 	else if (key == '3') SpendStat(2);
-	else if (key == 'r' || key == 'R') Reset(0);
 }
 
 
@@ -2044,7 +2344,7 @@ static void DrawMonsterSprite(const MonsterActor& m, float sx, float sy)
 		t = m.phase / 7.0f;                   // 움직일 때 위상은 초당 7
 	}
 
-	float k = MonSpriteScale(m.species);
+	float k = MonSpriteScale(m.species) * m.sizeMul;
 	R->DrawShadow(sx + 2.0f, sy + 1.0f, (m.species == SP_BOAR ? 46.0f : 30.0f) * k / 1.25f,
 		16.0f, 0.30f, 0.24f);
 	Col tint(1.0f, 1.0f, 1.0f);
@@ -2065,10 +2365,22 @@ void MonsterActor::OnRender(const RenderContext&, float sx, float sy)
 	if (MonSpriteReady(species))
 	{
 		DrawMonsterSprite(*this, sx, sy);
-		if (hp < si.maxHp)
+		if (boss)
+		{
+			// 우두머리 — 항상 이름과 긴 체력 막대
+			float w = 96.0f;
+			float ratio = (float)hp / (float)maxHp;
+			float gy = sy - 72.0f * sizeMul - 6.0f;
+			R->DrawRect(sx, gy, w + 4.0f, 9.0f, Fade(Col(0.08f, 0.06f, 0.06f), 0.80f), 0.5f);
+			R->DrawRect(sx - w * 0.5f + w * ratio * 0.5f, gy, w * ratio, 6.0f,
+				Col(0.95f, 0.55f, 0.25f), Col(0.70f, 0.30f, 0.16f), 0.5f);
+			R->DrawDiamond(sx - w * 0.5f - 10.0f, gy, 12.0f, 12.0f, Col(1.0f, 0.86f, 0.45f));
+			return;
+		}
+		if (hp < maxHp)
 		{
 			float w = 38.0f;
-			float ratio = (float)hp / (float)si.maxHp;
+			float ratio = (float)hp / (float)maxHp;
 			float gy = sy - (species == SP_BOAR ? 72.0f : 62.0f);
 			R->DrawRect(sx, gy, w + 2.0f, 6.0f, Fade(Col(0.08f, 0.06f, 0.06f), 0.75f), 0.5f);
 			R->DrawRect(sx - w * 0.5f + w * ratio * 0.5f, gy, w * ratio, 4.0f,
@@ -2129,10 +2441,10 @@ void MonsterActor::OnRender(const RenderContext&, float sx, float sy)
 	R->ClearAnchor();
 
 	// 체력 게이지 — 다친 개체만
-	if (hp < si.maxHp)
+	if (hp < maxHp)
 	{
 		float w = 38.0f;
-		float ratio = (float)hp / (float)si.maxHp;
+		float ratio = (float)hp / (float)maxHp;
 		R->DrawRect(sx, sy - 62.0f, w + 2.0f, 6.0f, Fade(Col(0.08f, 0.06f, 0.06f), 0.75f), 0.5f);
 		R->DrawRect(sx - w * 0.5f + w * ratio * 0.5f, sy - 62.0f, w * ratio, 4.0f,
 			Col(0.85f, 0.35f, 0.30f), Col(0.62f, 0.22f, 0.20f), 0.5f);
@@ -2598,8 +2910,51 @@ void CatchFxActor::OnRender(const RenderContext&, float sx, float sy)
 	if (t > len) return;
 	bool flip = false;
 	int dir = SpriteAtlas::SpriteDirFromWorld(dirX, dirY, &flip);
-	DrawSpriteFrame(R, sa.AnimFrameAt(anim, dir, t), sx, sy, MonSpriteScale(species), flip,
+	DrawSpriteFrame(R, sa.AnimFrameAt(anim, dir, t), sx, sy, MonSpriteScale(species) * size, flip,
 		Col(1.0f, 1.0f, 1.0f, 1.0f - u * 0.6f));
+}
+
+void RivalActor::OnRender(const RenderContext&, float sx, float sy)
+{
+	float a = leaving ? 1.0f - leaveT / 2.4f : 1.0f;
+	if (a <= 0.0f) return;
+	R->SetAnchor(sx, sy, GetDepth(), ANCHOR_HAZE);
+	if (Cast::Ready())
+	{
+		// 붉은 견습복 + 귀족 모자. 협회 수석 견습의 자존심
+		Cast::DrawVillager(R, sx, sy, faceX, faceY, leaving, phase, g_Time,
+			Col(0.62f * a + (1.0f - a) * 0.4f, 0.20f, 0.22f), Cast::HAT_NOBLE, PLAYER_SPRITE_SCALE);
+	}
+	else
+	{
+		R->DrawShadow(sx, sy, 30.0f, 14.0f, 0.34f, 0.22f);
+		R->DrawRect(sx, sy - 30.0f, 22.0f, 44.0f, Col(0.62f, 0.20f, 0.22f, a), 0.4f);
+		R->DrawEllipse(sx, sy - 60.0f, 20.0f, 20.0f, Col(0.94f, 0.80f, 0.68f, a));
+	}
+	R->ClearAnchor();
+}
+
+void ExitActor::OnRender(const RenderContext&, float sx, float sy)
+{
+	// 땅에 빛나는 고리 + 이정표. 쪽지가 가리킨 북쪽 길
+	float pulse = 0.5f + 0.5f * sinf(t * 3.0f);
+	R->DrawEllipse(sx, sy, 110.0f + pulse * 14.0f, 52.0f + pulse * 7.0f,
+		Fade(Col(1.0f, 0.86f, 0.50f), 0.16f + pulse * 0.10f));
+	R->DrawEllipse(sx, sy, 70.0f, 32.0f, Fade(Col(1.0f, 0.92f, 0.66f), 0.22f));
+	for (int i = 0; i < 6; ++i)
+	{
+		float u = fmodf(t * 0.5f + i / 6.0f, 1.0f);
+		float a = i * 1.047f + t * 0.6f;
+		R->DrawEllipse(sx + cosf(a) * 30.0f, sy - 10.0f - u * 90.0f + sinf(a) * 10.0f, 5.0f, 5.0f,
+			Fade(Col(1.0f, 0.95f, 0.75f), (1.0f - u) * 0.8f));
+	}
+	R->DrawShadow(sx + 2.0f, sy, 22.0f, 10.0f, 0.3f, 0.2f);
+	R->DrawRect(sx, sy - 34.0f, 7.0f, 68.0f, Col(0.56f, 0.40f, 0.26f), Col(0.38f, 0.26f, 0.16f), 0.3f);
+	R->SetRotation(-0.12f);
+	R->DrawRect(sx + 18.0f, sy - 58.0f, 54.0f, 18.0f, Col(0.74f, 0.56f, 0.36f), Col(0.56f, 0.40f, 0.24f),
+		0.15f, 0.2f);
+	R->ClearRotation();
+	R->DrawTriangle(sx + 50.0f, sy - 62.0f, 12.0f, 18.0f, Col(0.74f, 0.56f, 0.36f), Col(0.56f, 0.40f, 0.24f));
 }
 
 void FloatTextActor::OnRender(const RenderContext&, float sx, float sy)
@@ -2677,7 +3032,7 @@ static void DrawUI()
 	R->DrawLabel(W - 30.0f - tw, 21.0f, buf, UI_TEXT, FONT_SMALL);
 
 	// ---- 스탯 포인트 알림 ----------------------------------------------------
-	if (g_Player->statPoints > 0 && !g_StatPanel)
+	if (g_Player->statPoints > 0 && !g_StatPanel && !DialogOpen())
 	{
 		swprintf_s(buf, 128, L"스탯 포인트 %d   [Tab]", g_Player->statPoints);
 		int pw = R->LabelWidth(buf, FONT_BODY);
@@ -2694,7 +3049,75 @@ static void DrawUI()
 		R->DrawLabel(48.0f, H - 168.0f, L"W A S D    이동",      Fade(UI_TEXT, a), FONT_SMALL);
 		R->DrawLabel(48.0f, H - 142.0f, L"Space / E  공격",      Fade(UI_TEXT, a), FONT_SMALL);
 		R->DrawLabel(48.0f, H - 116.0f, L"Tab        스탯",      Fade(UI_TEXT, a), FONT_SMALL);
-		R->DrawLabel(48.0f, H -  90.0f, L"R          맵 재생성", Fade(UI_TEXT, a), FONT_SMALL);
+		R->DrawLabel(48.0f, H -  90.0f, L"ESC        일시정지",  Fade(UI_TEXT, a), FONT_SMALL);
+	}
+
+	// ---- 2막 목표 ------------------------------------------------------------
+	{
+		float oy = 140.0f;
+		DrawPanel(176.0f, oy + 30.0f, 320.0f, g_ExitOpen ? 44.0f : 74.0f, 0.62f);
+		R->DrawRect(22.0f, oy + 30.0f, 4.0f, g_ExitOpen ? 26.0f : 56.0f, UI_GOLD, 0.5f);
+		if (g_ExitOpen)
+		{
+			R->DrawLabel(36.0f, oy + 20.0f, L"북쪽 길로 — 쪽지가 가리킨 곳", UI_GOLD, FONT_SMALL);
+		}
+		else
+		{
+			swprintf_s(buf, 128, L"재료   열매 %d/%d   등심 %d/%d",
+				g_Player->bag[IK_BERRY] < GOAL_BERRY ? g_Player->bag[IK_BERRY] : GOAL_BERRY, GOAL_BERRY,
+				g_Player->bag[IK_MEAT] < GOAL_MEAT ? g_Player->bag[IK_MEAT] : GOAL_MEAT, GOAL_MEAT);
+			R->DrawLabel(36.0f, oy + 6.0f, buf, g_Gathered ? UI_DIM : UI_TEXT, FONT_SMALL);
+			R->DrawLabel(36.0f, oy + 32.0f, g_BossCaught ? L"우두머리 알밤멧돼지   포획" :
+				L"숲 가장 안쪽의 우두머리 알밤멧돼지", g_BossCaught ? UI_DIM : UI_TEXT, FONT_SMALL);
+		}
+	}
+
+	// ---- 길잡이 — 목표 쪽을 가리키는 화살표 (플레이어 발치) ----------------
+	if (!DialogOpen() && (g_ExitOpen || (!g_BossCaught && g_Gathered)))
+	{
+		float tx = g_ExitOpen ? g_ExitX : g_BossHomeX;
+		float ty = g_ExitOpen ? g_ExitY : g_BossHomeY;
+		if (!g_ExitOpen)
+		{
+			// 우두머리는 움직이므로 살아 있는 위치를 따라간다
+			const std::vector<Actor*>& mons = g_MonGroup->GetChildren();
+			for (size_t i = 0; i < mons.size(); ++i)
+			{
+				if (mons[i]->IsDestroyed()) continue;
+				const MonsterActor* m = static_cast<const MonsterActor*>(mons[i]);
+				if (m->boss) { tx = m->GetX(); ty = m->GetY(); break; }
+			}
+		}
+		float dx = tx - g_Player->GetX(), dy = ty - g_Player->GetY();
+		float dist = sqrtf(dx * dx + dy * dy);
+		if (dist > 4.0f)
+		{
+			float vx = (dx - dy) * TILE_W * 0.5f, vy = (dx + dy) * TILE_H * 0.5f;
+			float vl = sqrtf(vx * vx + vy * vy);
+			vx /= vl; vy /= vl;
+			float cx = W * 0.5f + vx * 70.0f, cy = H * 0.5f - 22.0f + vy * 44.0f;
+			float ang = atan2f(vx, -vy);
+			float pulse = 0.65f + 0.3f * sinf(g_Time * 5.0f);
+			R->SetRotation(ang);
+			R->DrawTriangle(cx, cy, 18.0f, 22.0f, Fade(UI_GOLD, pulse), Fade(Shade(UI_GOLD, 0.7f), pulse));
+			R->ClearRotation();
+		}
+	}
+
+	// ---- 대사 상자 ------------------------------------------------------------
+	if (DialogOpen())
+	{
+		const LineL1& ln = g_Lines[g_LineIdx];
+		const float boxH = 118.0f;
+		const float boxY = H - boxH * 0.5f - 26.0f;
+		DrawPanel(W * 0.5f, boxY, W - 120.0f, boxH, 0.90f);
+		R->DrawRect(W * 0.5f, boxY - boxH * 0.5f + 3.0f, W - 120.0f, 5.0f,
+			UI_GOLD, Shade(UI_GOLD, 0.6f), 0.5f);
+		float ty = H - 118.0f;
+		if (ln.who) R->DrawLabel(84.0f, ty - 32.0f, ln.who, UI_GOLD, FONT_BODY);
+		R->DrawLabel(84.0f, ty, ln.l1, UI_TEXT, FONT_BODY);
+		if (ln.l2) R->DrawLabel(84.0f, ty + 30.0f, ln.l2, UI_TEXT, FONT_BODY);
+		R->DrawLabel(W - 200.0f, H - 46.0f, L"[E]  계속", UI_DIM, FONT_SMALL);
 	}
 
 	// ---- 스탯 패널 -----------------------------------------------------------

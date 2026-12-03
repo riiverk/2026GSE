@@ -32,6 +32,8 @@ enum FontSize
 	FONT_SMALL = 0,
 	FONT_BODY,
 	FONT_TITLE,
+	FONT_LARGE,   // 장 제목·엔딩 요리 이름
+	FONT_HUGE,    // 타이틀 로고
 	FONT_COUNT
 };
 

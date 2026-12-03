@@ -28,3 +28,6 @@ Release/
 Logs/
 SimpleGame/Art/renders/
 SimpleGame/Art/preview/
+__pycache__/
+*.pyc
+*.blend1

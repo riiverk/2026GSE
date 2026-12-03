@@ -33,6 +33,8 @@
 | 알밤멧돼지 `boar` | 10본 (몸·머리·귀2·꼬리·다리4) | idle 6 · run 8 · windup 6 · charge 4 · caught 8 (레벨 1) |
 | 재료 `items` | — | `item_berry` `item_meat` `item_core` (레벨 1 드롭) |
 | 광장 건물 `landmarks` | — | `house_tavern` `house_inn` `house_guild` `mill` `house_manor` + `guild_flag_0..7` (바람) + `mill_blades_0..15` (90도 회전). 건물과 같은 피벗으로 겹친다 |
+| 황혼꿀새 `honeybird` | 9본 (몸·머리·볏·꼬리·날개2·발2) | idle 6 · fly 8 · caught 8. 3배로 구움 (3막) |
+| 북부 숲·엔딩 `finale` | — | `birch` `snowpine` `hut` `stump` `frostbush` `shop_sign`, `dish_first_icon` `dish_first_closeup`(편력의 파이) `dish_memory_closeup`(황혼꿀새 수프) |
 | 소품 `props` | — | 소나무, 덤불, 바위, 우물, 상자, 술통, 울타리, 포도나무(+송이), 갈대, 햇살풀, 천막 2색, 포장마차, 노점 5색, 모닥불 (`props.py`) |
 
 ## 다시 만들기
@@ -53,7 +55,11 @@ python boar.py
 python items.py
 python landmarks.py         # tavern inn guild mill manor 중 골라서도 된다
 python props.py             # 이름을 주면 그 소품만 (python props.py well crate)
+python honeybird.py
+python finale.py            # 이름을 주면 그것만 (python finale.py hut dish_first)
 python pack_atlas.py        # renders/* → ../Data/Sprites/sprites.{png,txt}, sprites_n.png
+                            # renders/<에셋> 이 없는 에셋은 지금 아틀라스에서 그대로 잘라 와 넣는다.
+                            # 그래서 새 에셋 하나만 구워도 전체를 다시 굽지 않아도 된다
 python mock_scene.py        # 엔진과 같은 좌표 계산으로 마을 한 장면 합성 (검수)
 ```
 
