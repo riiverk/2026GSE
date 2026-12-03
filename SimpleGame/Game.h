@@ -18,6 +18,15 @@ namespace Game
 	void SetKey(unsigned char key, bool down);
 	void Interact();
 
+	// Act 1 is over: the player boarded the inspector's wagon.
+	bool ActComplete();
+
+	// Title-screen backdrop: the village keeps living (residents, mobs) with
+	// no player input, and is drawn from a free camera without player or UI.
+	// RenderBackdrop does BeginFrame .. EndFrame; the caller draws its UI after.
+	void UpdateBackdrop(float dt);
+	void RenderBackdrop(float camWX, float camWY);
+
 	// Thanks ritual right after a catch (G). Villagers who see it react.
 	void Gratitude();
 

@@ -15,6 +15,7 @@
 #include "Platform.h"
 #include "Profiler.h"
 #include "Sim/SimWorld.h"
+#include "Cast.h"
 
 // =============================================================================
 // 그랑 구스토 — 튜토리얼 레벨 (고향 마을)
@@ -107,7 +108,9 @@ enum EntType
 {
 	E_TREE = 0, E_PINE, E_BUSH, E_ROCK, E_HOUSE, E_WELL, E_CRATE, E_BARREL,
 	E_FENCE, E_VINE, E_REED, E_POT, E_NPC, E_HERB, E_MONSTER, E_BEAST,
-	E_TENT, E_WAGON, E_STALL, E_CAMPFIRE
+	E_TENT, E_WAGON, E_STALL, E_CAMPFIRE,
+	E_INSPECTOR,   // 협회 심사관 베르나르 — 요리가 끝나면 솥 옆에 나타난다
+	E_DEPART       // 떠나는 마차 — 동쪽 문 밖. 1막의 끝
 };
 
 // E_HOUSE 의 data. 0..99 는 주택 번호, 그 위는 특수 건물
@@ -165,7 +168,10 @@ static const float MOB_RESPAWN_VAR = 35.0f;
 // 퀘스트
 // -----------------------------------------------------------------------------
 
-enum QuestState { Q_TALK = 0, Q_HUNT_SMALL, Q_BEAST, Q_COOK, Q_DONE };
+// Q_JUDGE  요리를 마쳤다. 심사관이 솥 옆에서 기다린다
+// Q_DEPART 견습 허가증을 받았다. 동쪽 문 밖 마차로
+// Q_DONE   마차에 올랐다 — 1막 끝 (SimpleGame 이 2막으로 넘긴다)
+enum QuestState { Q_TALK = 0, Q_HUNT_SMALL, Q_BEAST, Q_COOK, Q_JUDGE, Q_DEPART, Q_DONE };
 
 static const int TOMATO_GOAL = 3;
 
@@ -186,6 +192,9 @@ struct Dialog
 
 static Dialog g_Dlg;
 static bool   g_DlgOpen;
+static std::vector<Dialog> g_DlgQueue;   // 이어지는 쪽. E 로 넘긴다
+static bool   g_DepartOnClose;          // 마지막 쪽을 닫으면 1막이 끝난다
+static bool   g_ActDone;
 
 static void OpenDialog(const wchar_t* who, const wchar_t* a,
 	const wchar_t* b = 0, const wchar_t* c = 0)
@@ -195,6 +204,24 @@ static void OpenDialog(const wchar_t* who, const wchar_t* a,
 	g_Dlg.l2  = b ? b : L"";
 	g_Dlg.l3  = c ? c : L"";
 	g_DlgOpen = true;
+	g_DlgQueue.clear();
+}
+
+// 여러 쪽짜리 대화. 첫 쪽을 열고 나머지는 차례로 기다린다
+static void QueueDialog(const wchar_t* who, const wchar_t* a,
+	const wchar_t* b = 0, const wchar_t* c = 0)
+{
+	if (!g_DlgOpen)
+	{
+		OpenDialog(who, a, b, c);
+		return;
+	}
+	Dialog d;
+	d.who = who ? who : L"";
+	d.l1  = a ? a : L"";
+	d.l2  = b ? b : L"";
+	d.l3  = c ? c : L"";
+	g_DlgQueue.push_back(d);
 }
 
 // -----------------------------------------------------------------------------
@@ -714,6 +741,11 @@ static void BuildVillage()
 
 	// 어머니의 솥 — 집 뒤편
 	AddEnt(E_POT, 66.8f + OFS, 78.0f + OFS, 0);
+	// 심사관은 요리가 끝나야 나타난다 (SpawnInspector 가 자리를 잡는다)
+	{
+		int k = AddEnt(E_INSPECTOR, 67.9f + OFS, 78.9f + OFS, 0);
+		g_Ents[k].active = false;
+	}
 
 	AddEnt(E_CRATE,  59.4f + OFS, 66.4f + OFS, 0);
 	AddEnt(E_CRATE,  59.4f + OFS, 67.1f + OFS, 0);
@@ -740,6 +772,9 @@ static void BuildVillage()
 	// 동쪽 문 — 교역로 입구
 	AddEnt(E_FENCE, 138.6f, 111.4f, 0);
 	AddEnt(E_FENCE, 138.6f, 116.2f, 0);
+	// 심사관의 마차 — 문 바로 밖. 1막의 출구
+	AddEnt(E_DEPART, 142.2f, 113.6f, 0);
+	BlockTile(142, 113);
 
 	// 포도밭 이랑 (기존 배치를 넓힌 밭에 맞춰 반복)
 	for (int r2 = 0; r2 < 7; ++r2)
@@ -1803,6 +1838,9 @@ void Reset()
 	g_Robberies   = 0;
 
 	g_Quest       = Q_TALK;
+	g_DlgQueue.clear();
+	g_DepartOnClose = false;
+	g_ActDone     = false;
 	g_TomatoCount = 0;
 	g_HerbCount   = 0;
 	g_CatchCount  = 0;
@@ -1844,6 +1882,7 @@ void Init(Renderer* renderer, int screenW, int screenH)
 	SCR_W = screenW;
 	SCR_H = screenH;
 	LoadSprites();
+	Cast::Load();
 	Reset();
 }
 
@@ -2137,6 +2176,8 @@ static int FindInteractable()
 		if (e.type == E_MONSTER) usable = true;
 		if (e.type == E_BEAST)   usable = (g_Quest == Q_BEAST);
 		if (e.type == E_POT)     usable = (g_Quest == Q_COOK);
+		if (e.type == E_INSPECTOR) usable = true;
+		if (e.type == E_DEPART)  usable = (g_Quest == Q_DEPART);
 		if (!usable) continue;
 
 		float dx = e.x - g_PlayerX;
@@ -2157,6 +2198,8 @@ static const wchar_t* InteractLabel(int idx)
 	case E_MONSTER: return L"[E]  사냥";
 	case E_BEAST:   return L"[E]  사냥";
 	case E_POT:     return L"[E]  요리";
+	case E_INSPECTOR: return L"[E]  대화";
+	case E_DEPART:  return L"[E]  마차에 오른다";
 	default:        return 0;
 	}
 }
@@ -2195,6 +2238,19 @@ static void TalkToMira()
 		OpenDialog(L"미라",
 			L"솥은 아직 안 식었을 거야.",
 			L"심사관은 내가 붙잡아 둘 테니 얼른 가.", 0);
+		break;
+
+	case Q_JUDGE:
+		OpenDialog(L"미라",
+			L"심사관 나리 오셨다. 솥 옆에 계셔.",
+			L"떨지 말고. 네 요리는 네가 제일 잘 알잖아.", 0);
+		break;
+
+	case Q_DEPART:
+		OpenDialog(L"미라",
+			L"...뭔가 빠져 있다고?  그 양반 입맛도 참.",
+			L"가게는 내가 가끔 들여다볼게. 다녀와, 리노.",
+			L"마차는 동쪽 문 밖에 서 있어.");
 		break;
 
 	default:
@@ -2303,14 +2359,92 @@ void Gratitude()
 	if (g_SimOk) g_Sim.OnPlayerEvent("gratitude", g_PlayerX, g_PlayerY);
 }
 
+// 요리가 끝나면 심사관이 솥 옆에 나타난다. 막힌 자리를 피해 둔다
+static void SpawnInspector(const Entity& pot)
+{
+	static const float OFF[][2] = { { 1.1f, 0.9f }, { -0.9f, 1.1f }, { 1.3f, -0.6f },
+		{ -1.2f, -0.8f }, { 0.0f, 1.5f }, { 1.6f, 0.0f } };
+	float x = pot.x + OFF[0][0], y = pot.y + OFF[0][1];
+	for (int i = 0; i < 6; ++i)
+	{
+		float tx = pot.x + OFF[i][0], ty = pot.y + OFF[i][1];
+		if (!IsBlocked(tx, ty)) { x = tx; y = ty; break; }
+	}
+	for (size_t i = 0; i < g_Ents.size(); ++i)
+	{
+		if (g_Ents[i].type != E_INSPECTOR) continue;
+		g_Ents[i].x = x;
+		g_Ents[i].y = y;
+		g_Ents[i].active = true;
+		return;
+	}
+}
+
+static void TalkToInspector()
+{
+	if (g_Quest == Q_JUDGE)
+	{
+		OpenDialog(L"심사관 베르나르",
+			L"...흠. 토마토마의 단맛, 호수사슴의 기름. 불도 정직하게 썼군.",
+			L"엘레나의 솥이라더니, 냄새는 그대로다.", 0);
+		QueueDialog(L"심사관 베르나르",
+			L"나쁘지 않은데,",
+			L"뭔가 빠져 있군.", 0);
+		QueueDialog(0,
+			L"알고 있다. 그 맛이 없다.",
+			L"어머니가 딱 한 번 만들어 줬던, 이름도 모르는 그 맛.", 0);
+		QueueDialog(L"심사관 베르나르",
+			L"협회 견습 허가증이다. 이제 채집도 사냥도 협회 이름으로 할 수 있다.",
+			L"빠진 게 뭔지는 이 마을 안에서는 못 찾아.",
+			L"동쪽 문 밖에 내 마차가 있다. 가는 길에 사냥터가 있지.");
+		g_Quest = Q_DEPART;
+		return;
+	}
+	OpenDialog(L"심사관 베르나르",
+		L"마차는 동쪽 문 밖이다. 날 저물기 전에 출발하지.",
+		L"견습이 협회 심사관을 기다리게 하는 법은 없다.", 0);
+}
+
 void Interact()
 {
-	if (g_DlgOpen) { g_DlgOpen = false; return; }
+	if (g_DlgOpen)
+	{
+		if (!g_DlgQueue.empty())
+		{
+			g_Dlg = g_DlgQueue.front();
+			g_DlgQueue.erase(g_DlgQueue.begin());
+			return;
+		}
+		g_DlgOpen = false;
+		if (g_DepartOnClose)
+		{
+			g_DepartOnClose = false;
+			g_Quest = Q_DONE;
+			g_ActDone = true;
+		}
+		return;
+	}
 
 	int idx = FindInteractable();
 	if (idx < 0) return;
 
 	Entity& e = g_Ents[idx];
+
+	if (e.type == E_INSPECTOR)
+	{
+		TalkToInspector();
+		return;
+	}
+
+	if (e.type == E_DEPART && g_Quest == Q_DEPART)
+	{
+		OpenDialog(0,
+			L"리노는 마지막으로 마을 쪽을 돌아보았다.",
+			L"광장의 우물, 방앗간 날개, 어머니의 솥에서 아직 오르는 김.", 0);
+		QueueDialog(L"리노", L"다녀올게.", 0, 0);
+		g_DepartOnClose = true;
+		return;
+	}
 
 	if (e.type == E_NPC)
 	{
@@ -2383,12 +2517,16 @@ void Interact()
 
 	if (e.type == E_POT && g_Quest == Q_COOK)
 	{
-		g_Quest = Q_DONE;
+		g_Quest = Q_JUDGE;
 		g_ClearAt = g_Time;
+		SpawnInspector(e);
 		OpenDialog(0,
 			L"토마토마 셋, 호수사슴 하나, 그리고 어머니의 솥.",
 			L"어머니의 요리는 아니다. 시작할 때부터 알고 있었다.",
 			L"이건 내 것이고, 맛있다.");
+		QueueDialog(0,
+			L"그때 광장 쪽에서 말발굽 소리가 났다.",
+			L"협회 문장을 단 사람이 솥 냄새를 따라 걸어온다.", 0);
 		return;
 	}
 }
@@ -2814,7 +2952,7 @@ static void DrawPot(float sx, float sy)
 	if (g_SprOk && g_SpHearth >= 0 && g_SpCauldron >= 0)
 	{
 		// 화덕 → 불꽃(셰이더) → 솥 순서. 솥이 돌 위로 떠 있어서 그 틈으로 불이 보인다
-		float amp = (g_Quest == Q_DONE) ? 1.0f : 0.6f;
+		float amp = (g_Quest >= Q_JUDGE) ? 1.0f : 0.6f;
 		R->DrawShadow(sx + 3.0f, sy + 3.0f, 58.0f, 26.0f, 0.30f, 0.24f);
 		DrawSpr(g_Spr.Frame(g_SpHearth), sx, sy, 1.0f, false, Col(1.0f, 1.0f, 1.0f));
 		R->DrawEllipse(sx, sy - 6.0f, 54.0f, 26.0f,
@@ -2822,7 +2960,7 @@ static void DrawPot(float sx, float sy)
 		R->DrawFlame(sx, sy - 13.0f, 26.0f, 30.0f, g_Time, 0.75f + 0.25f * amp, 1.0f);
 		DrawSpr(g_Spr.Frame(g_SpCauldron), sx, sy, 1.0f, false, Col(1.0f, 1.0f, 1.0f));
 
-		if (g_Quest == Q_DONE)
+		if (g_Quest >= Q_JUDGE)
 		{
 			for (int i = 0; i < 5; ++i)
 			{
@@ -2849,7 +2987,7 @@ static void DrawPot(float sx, float sy)
 		Shade(C_STONE, 1.06f), Shade(C_STONE, 0.72f), 0.20f);
 
 	// 불꽃 — 요리가 끝나면 더 세게 흔들린다
-	float amp = (g_Quest == Q_DONE) ? 1.0f : 0.55f;
+	float amp = (g_Quest >= Q_JUDGE) ? 1.0f : 0.55f;
 	float f1 = 14.0f + sinf(g_Time * 9.0f) * 4.0f * amp;
 	float f2 = 11.0f + sinf(g_Time * 7.3f + 1.7f) * 4.0f * amp;
 	R->DrawTriangle(sx - 8.0f, sy - 16.0f, 15.0f, f1,
@@ -2863,7 +3001,7 @@ static void DrawPot(float sx, float sy)
 	R->DrawEllipse(sx, sy - 44.0f, 46.0f, 12.0f,
 		Col(0.36f, 0.34f, 0.36f), Col(0.22f, 0.21f, 0.23f));
 
-	if (g_Quest == Q_DONE)
+	if (g_Quest >= Q_JUDGE)
 	{
 		// 김 — 기획서에 적은 대로, 이 게임의 하이라이트는 먹는 순간이다
 		for (int i = 0; i < 5; ++i)
@@ -3525,6 +3663,28 @@ static void DrawAgent(const Agent& a, float sx, float sy)
 	}
 }
 
+// 협회 심사관 베르나르. 남색 정장 + 관리 모자. 리노 쪽을 본다
+static void DrawInspector(const Entity& e, float sx, float sy)
+{
+	float fx = g_PlayerX - e.x, fy = g_PlayerY - e.y;
+	float top;
+	if (Cast::Ready())
+	{
+		top = Cast::DrawVillager(R, sx, sy, fx, fy, false, 0.0f, g_Time + e.phase,
+			Col(0.26f, 0.30f, 0.46f), Cast::HAT_OFFICIAL, VILLAGER_SPRITE_SCALE);
+	}
+	else
+	{
+		float bob = DrawPerson(sx, sy, Col(0.26f, 0.30f, 0.46f), g_Time, false, fx, fy, 1.0f, false);
+		top = sy - bob - 58.0f;
+	}
+	if (g_Quest == Q_JUDGE)
+	{
+		float b = fabsf(sinf(g_Time * 3.0f)) * 6.0f;
+		DrawDownTriangle(sx, top - 26.0f - b, 16.0f, 14.0f, Col(1.0f, 0.86f, 0.42f));
+	}
+}
+
 static void DrawEntity(const Entity& e, float sx, float sy)
 {
 	switch (e.type)
@@ -3549,6 +3709,15 @@ static void DrawEntity(const Entity& e, float sx, float sy)
 	case E_STALL:    DrawStall(e, sx, sy); break;
 	case E_CAMPFIRE: DrawCampfire(sx, sy); break;
 	case E_NPC:      DrawAgent(g_Agents[e.data], sx, sy); break;
+	case E_INSPECTOR: DrawInspector(e, sx, sy); break;
+	case E_DEPART:
+		DrawWagon(e, sx, sy);
+		if (g_Quest == Q_DEPART)
+		{
+			float b = fabsf(sinf(g_Time * 3.0f)) * 6.0f;
+			DrawDownTriangle(sx, sy - 110.0f - b, 16.0f, 14.0f, Col(1.0f, 0.86f, 0.42f));
+		}
+		break;
 	default: break;
 	}
 }
@@ -3674,8 +3843,14 @@ static void ObjectiveText(wchar_t* out, int cap)
 	case Q_COOK:
 		swprintf_s(out, cap, L"부엌으로 돌아가 요리하자");
 		break;
+	case Q_JUDGE:
+		swprintf_s(out, cap, L"솥 옆의 협회 심사관에게 요리를 내자");
+		break;
+	case Q_DEPART:
+		swprintf_s(out, cap, L"동쪽 문 밖, 심사관의 마차로 (광장에서 동쪽 시장 너머)");
+		break;
 	default:
-		swprintf_s(out, cap, L"첫 요리가 완성됐다");
+		swprintf_s(out, cap, L"출발");
 		break;
 	}
 }
@@ -3906,41 +4081,30 @@ static void DrawUI()
 		R->DrawLabel(W - 200.0f, H - 46.0f, L"[E]  계속", UI_DIM, FONT_SMALL);
 	}
 
-	// ---- 클리어 ------------------------------------------------------------
-	if (g_Quest == Q_DONE && !g_DlgOpen && g_ClearAt >= 0.0f)
+	// ---- 첫 요리 ------------------------------------------------------------
+	// 이 게임의 하이라이트는 먹는 순간이다 — 완성된 한 그릇을 크게 보여 준다.
+	// 대사를 다 넘긴 뒤 몇 초 동안만 띄우고, 심사관 장면으로 이어진다
+	if (g_Quest == Q_JUDGE && !g_DlgOpen && g_ClearAt >= 0.0f && g_SprOk && g_SpDishClose >= 0)
 	{
-		// 이 게임의 하이라이트는 먹는 순간이다 — 완성된 한 그릇을 크게 보여 준다
-		if (g_SprOk && g_SpDishClose >= 0)
+		static float shownAt = -1.0f;
+		static float clearSeen = -2.0f;
+		if (clearSeen != g_ClearAt) { clearSeen = g_ClearAt; shownAt = g_Time; }
+		float since = g_Time - shownAt;
+		if (since < 5.0f)
 		{
-			float since = g_Time - g_ClearAt;
 			float in = since < 0.6f ? since / 0.6f : 1.0f;
+			if (since > 4.2f) in = (5.0f - since) / 0.8f;
 			float bob = sinf(g_Time * 1.6f) * 3.0f;
-			float dy = H * 0.5f - 238.0f + bob + (1.0f - in) * 24.0f;
+			float dy = H * 0.5f - 60.0f + bob + (1.0f - in) * 24.0f;
 			R->DrawEllipse(W * 0.5f, dy + 74.0f, 270.0f, 50.0f, Fade(Col(0.0f, 0.0f, 0.0f), 0.30f * in));
-			DrawSpr(g_Spr.Frame(g_SpDishClose), W * 0.5f, dy, 1.6f, false, Fade(Col(1, 1, 1), in));
-			for (int i = 0; i < 4; ++i)
-			{
-				float t = g_Time * 0.6f + i * 0.25f;
-				float up = t - floorf(t);
-				R->DrawEllipse(W * 0.5f - 40.0f + i * 26.0f + sinf(t * 4.0f + i) * 6.0f,
-					dy - 30.0f - up * 70.0f, 18.0f + up * 20.0f, 16.0f + up * 18.0f,
-					Fade(Col(1.0f, 0.98f, 0.94f), (1.0f - up) * 0.22f * in));
-			}
+			DrawSpr(g_Spr.Frame(g_SpDishClose), W * 0.5f, dy, 1.4f, false, Fade(Col(1, 1, 1), in));
+			Cast::DrawSteam(R, W * 0.5f, dy - 40.0f, g_Time, 26.0f, 80.0f, 0.22f * in);
+			R->DrawLabelCentered(W * 0.5f, dy + 150.0f, L"첫 요리 — 토마토마와 호수사슴 스튜",
+				Fade(UI_GOLD, in), FONT_TITLE);
+			swprintf_s(buf, 192, L"소요 시간 %02d:%02d   ·   잡은 미식종 %d   ·   채집 %d",
+				(int)(g_ClearAt / 60.0f), (int)fmodf(g_ClearAt, 60.0f), g_CatchCount, g_HerbCount);
+			R->DrawLabelCentered(W * 0.5f, dy + 194.0f, buf, Fade(UI_DIM, in), FONT_SMALL);
 		}
-		DrawPanel(W * 0.5f, H * 0.5f - 50.0f, 460.0f, 168.0f, 0.86f);
-		R->DrawLabelCentered(W * 0.5f, H * 0.5f - 116.0f, L"튜토리얼 완료",
-			UI_GOLD, FONT_TITLE);
-
-		swprintf_s(buf, 192, L"소요 시간   %02d:%02d",
-			(int)(g_ClearAt / 60.0f), (int)fmodf(g_ClearAt, 60.0f));
-		R->DrawLabelCentered(W * 0.5f, H * 0.5f - 66.0f, buf, UI_TEXT, FONT_BODY);
-
-		swprintf_s(buf, 192, L"잡은 미식종 %d마리 · 채집 %d개",
-			g_CatchCount, g_HerbCount);
-		R->DrawLabelCentered(W * 0.5f, H * 0.5f - 36.0f, buf, UI_DIM, FONT_SMALL);
-
-		R->DrawLabelCentered(W * 0.5f, H * 0.5f + 2.0f, L"[R]  다시 하기",
-			UI_DIM, FONT_SMALL);
 	}
 
 	DrawNpcPanel();
@@ -3997,14 +4161,43 @@ static void DrawDayTint()
 // Render
 // =============================================================================
 
+// 타이틀 배경 모드 — 카메라를 따로 두고 리노·UI 를 그리지 않는다
+static bool  g_Backdrop;
+static float g_BackCamX, g_BackCamY;
+
+bool ActComplete()
+{
+	return g_ActDone;
+}
+
+void UpdateBackdrop(float dt)
+{
+	g_Time += dt;
+	if (g_SimOk) g_Sim.Update(dt);
+	UpdateSpriteFx(dt);
+	UpdateMonsters(dt);
+	UpdateAgents(dt);
+}
+
+void RenderBackdrop(float camWX, float camWY)
+{
+	g_Backdrop = true;
+	g_BackCamX = camWX;
+	g_BackCamY = camWY;
+	Render();
+	g_Backdrop = false;
+}
+
 void Render()
 {
 	if (R == 0) return;
 
 	R->BeginFrame(C_SKY);
 
+	const float viewX = g_Backdrop ? g_BackCamX : g_PlayerX;
+	const float viewY = g_Backdrop ? g_BackCamY : g_PlayerY;
 	float camX, camY;
-	IsoToScreen(g_PlayerX, g_PlayerY, &camX, &camY);
+	IsoToScreen(viewX, viewY, &camX, &camY);
 	const float offX = SCR_W * 0.5f - camX;
 	const float offY = SCR_H * 0.5f - camY;
 	g_CamOffX = offX;
@@ -4022,7 +4215,7 @@ void Render()
 	// 장식은 플레이어 주변 창만 돈다. 1280x720 에서 보이는 범위는 대각선
 	// 방향으로 약 ±21 타일.
 	const int VIEW = 26;
-	int px = (int)g_PlayerX, py = (int)g_PlayerY;
+	int px = (int)viewX, py = (int)viewY;
 	int x0 = px - VIEW < 0 ? 0 : px - VIEW;
 	int y0 = py - VIEW < 0 ? 0 : py - VIEW;
 	int x1 = px + VIEW >= MAP_W ? MAP_W - 1 : px + VIEW;
@@ -4064,12 +4257,15 @@ void Render()
 		order.push_back(d);
 	}
 
-	DrawItem me;
-	me.depth = g_PlayerX + g_PlayerY;
-	me.index = -1;
-	order.push_back(me);
+	if (!g_Backdrop)
+	{
+		DrawItem me;
+		me.depth = g_PlayerX + g_PlayerY;
+		me.index = -1;
+		order.push_back(me);
+	}
 
-	if (TartuReady())
+	if (TartuReady() && !g_Backdrop)
 	{
 		DrawItem td;
 		td.depth = g_TartuX + g_TartuY;
@@ -4125,7 +4321,7 @@ void Render()
 	R->EndFrame();
 
 	DrawDayTint();
-	DrawUI();
+	if (!g_Backdrop) DrawUI();
 }
 
 } // namespace Game

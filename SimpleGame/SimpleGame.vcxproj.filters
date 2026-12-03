@@ -45,6 +45,15 @@
     <ClInclude Include="KoreanFont.h">
       <Filter>헤더 파일</Filter>
     </ClInclude>
+    <ClInclude Include="Cast.h">
+      <Filter>헤더 파일</Filter>
+    </ClInclude>
+    <ClInclude Include="Story.h">
+      <Filter>헤더 파일</Filter>
+    </ClInclude>
+    <ClInclude Include="Finale.h">
+      <Filter>헤더 파일</Filter>
+    </ClInclude>
     <ClInclude Include="Actor.h">
       <Filter>헤더 파일</Filter>
     </ClInclude>
@@ -81,6 +90,15 @@
       <Filter>소스 파일</Filter>
     </ClCompile>
     <ClCompile Include="KoreanFont.cpp">
+      <Filter>소스 파일</Filter>
+    </ClCompile>
+    <ClCompile Include="Cast.cpp">
+      <Filter>소스 파일</Filter>
+    </ClCompile>
+    <ClCompile Include="Story.cpp">
+      <Filter>소스 파일</Filter>
+    </ClCompile>
+    <ClCompile Include="Finale.cpp">
       <Filter>소스 파일</Filter>
     </ClCompile>
     <ClCompile Include="Actor.cpp">

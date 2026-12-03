@@ -160,6 +160,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Actor.h" />
+    <ClInclude Include="Cast.h" />
+    <ClInclude Include="Finale.h" />
     <ClInclude Include="Game.h" />
     <ClInclude Include="JsonWriter.h" />
     <ClInclude Include="Level1.h" />
@@ -171,6 +173,7 @@
     <ClInclude Include="Renderer.h" />
     <ClInclude Include="SceneGraph.h" />
     <ClInclude Include="SpriteAtlas.h" />
+    <ClInclude Include="Story.h" />
     <ClInclude Include="Dependencies\stb_image.h" />
     <ClInclude Include="Sim\SimData.h" />
     <ClInclude Include="Sim\SimGgd.h" />
@@ -182,6 +185,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Actor.cpp" />
+    <ClCompile Include="Cast.cpp" />
+    <ClCompile Include="Finale.cpp" />
     <ClCompile Include="Game.cpp" />
     <ClCompile Include="Level1.cpp" />
     <ClCompile Include="Model.cpp" />
@@ -194,6 +199,7 @@
     <ClCompile Include="Renderer.cpp" />
     <ClCompile Include="SceneGraph.cpp" />
     <ClCompile Include="SimpleGame.cpp" />
+    <ClCompile Include="Story.cpp" />
     <ClCompile Include="SpriteAtlas.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
