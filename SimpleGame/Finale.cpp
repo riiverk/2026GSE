@@ -32,7 +32,7 @@ static const float CLEAR_X = 11.0f, CLEAR_Y = 11.0f, CLEAR_R = 8.6f;
 static const float POND_X = 13.2f, POND_Y = 5.4f, POND_R = 2.6f;
 static const float HUT_X = 5.6f, HUT_Y = 11.8f;
 static const float HERMIT_X = 7.2f, HERMIT_Y = 12.6f;
-static const float BIRD_X = 11.4f, BIRD_Y = 6.0f;      // 호숫가 그루터기 위
+static const float BIRD_X = 10.4f, BIRD_Y = 6.7f;      // 호숫가 그루터기 위 (얼음 밖)
 static const float START_X = 15.0f, START_Y = 16.4f;
 
 static const float PLAYER_SPEED = 3.8f;     // 눈길이라 마을보다 느리다
