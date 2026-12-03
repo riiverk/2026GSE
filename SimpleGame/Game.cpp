@@ -772,9 +772,9 @@ static void BuildVillage()
 	// 동쪽 문 — 교역로 입구
 	AddEnt(E_FENCE, 138.6f, 111.4f, 0);
 	AddEnt(E_FENCE, 138.6f, 116.2f, 0);
-	// 심사관의 마차 — 문 바로 밖. 1막의 출구
-	AddEnt(E_DEPART, 142.2f, 113.6f, 0);
-	BlockTile(142, 113);
+	// 심사관의 마차 — 문 바로 밖, 길 옆에 댔다 (길을 막으면 주민 경로가 꼬인다)
+	AddEnt(E_DEPART, 142.6f, 111.0f, 0);
+	BlockTile(142, 111);
 
 	// 포도밭 이랑 (기존 배치를 넓힌 밭에 맞춰 반복)
 	for (int r2 = 0; r2 < 7; ++r2)

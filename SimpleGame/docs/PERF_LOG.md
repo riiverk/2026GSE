@@ -102,12 +102,15 @@
 |---|---|---|
 | `startup.models_load` | ms | 모델 캐시 로드/빌드 |
 | `startup.complete` | ms | main 시작부터 첫 프레임 직전까지 |
-| `level1.reset` | seed, rooms, monsters, props, actors, ms | 맵 생성 (R 키 포함). 실행 중이면 그 프레임이 히치가 된다 |
+| `level1.reset` | seed, rooms, monsters, props, actors, ms | 맵 생성 (2막 진입 시). 페이드로 까만 화면 뒤에서 일어난다 |
 | `level1.ground_bake` | decor, decor_skipped, ms | 지면 장식(잡초·자갈) 정적 배치 기록 (맵마다 1회). skipped 는 곡선 경계 밖이라 안 심은 수 |
 | `render.terrain_upload` | tiles | 곡선 지형용 타일 종류 텍스처 업로드 (맵마다 1회) |
 | `render.static_batch_upload` | instances, bytes | 정적 배치 GPU 업로드 |
 | `text.atlas_reset` | reason | 글리프 아틀라스가 가득 차 비움. 한 프레임 글자가 깨질 수 있다 |
-| `scene.switch` | to | F1/F2 씬 전환 |
+| `scene.switch` | to | 씬 전환. to = title / cards / tutorial / level1 / finale / ending |
+| `finale.reset` | ok | 3막 북부 숲 초기화 |
+| `finale.choice` | choice | 3막 선택 (catch / release) |
+| `ending.start` | ending | 엔딩 시작 (catch / release) |
 
 ### session_end (정상 종료 시 마지막 줄)
 - `frame_interval_ms` p50/p95/p99/max — 세션 전체 체감 품질
@@ -189,6 +192,11 @@
 | `level1.monster_sep_pairs` | counter | 몬스터 밀어내기 비교 횟수 (N²) | > 20,000 `QUADRATIC_GROWTH` → 공간 격자 필요 |
 | `level1.monsters_alive` / `drops` / `float_texts` | gauge | 개체 수 | |
 | `level1.prop_cache_builds` / `prop_cache_instances` | counter | 프롭 도형 기록 (처음 화면에 들어올 때 1회) | 계속 나오면 캐시가 무효화되고 있다 |
+
+### finale (Finale.cpp — 3막 북부 숲)
+| 이름 | 종류 | 뜻 | 문제 신호 |
+|---|---|---|---|
+| `finale.update` / `finale.render` | scope | 북부 숲 갱신 / 그리기. 소품 100개 남짓이라 가볍다 | > 2 ms 면 이상 |
 
 ### tutorial (Game.cpp — 고향 마을)
 | 이름 | 종류 | 뜻 | 문제 신호 |
