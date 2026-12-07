@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 class Renderer;
 
@@ -24,6 +24,7 @@ namespace Story
 	enum TitleAction
 	{
 		TA_NONE = 0,
+		TA_CONTINUE,   // save.txt 에서 이어하기
 		TA_NEW,        // 프롤로그부터
 		TA_ACT1,       // 장 선택
 		TA_ACT2,
@@ -67,6 +68,14 @@ namespace Story
 	void PauseOpen();
 	void PauseRender();
 	int  PauseKey(int key);          // PauseAction
+
+	// ---- 지역 이름 띠 (지역에 들어설 때 잠깐) ----
+	void ShowBanner(const wchar_t* name, const wchar_t* sub);
+	void UpdateBanner(float dt);
+	void DrawBanner();
+
+	// ---- 지도 (M) — 열린 세계의 세 지역, 지금 위치, 목표, 막힌 길의 이유 ----
+	void DrawWorldMap(int currentRegion, float time);
 
 	// ---- 화면 전환 ----
 	// 0..1. 모든 UI 위에 검은 막을 덮는다 (FinishFrame 직전에 부른다)

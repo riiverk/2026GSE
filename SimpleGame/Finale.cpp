@@ -14,6 +14,7 @@
 #include "Cast.h"
 #include "SpriteAtlas.h"
 #include "Story.h"
+#include "World.h"
 #include "Profiler.h"
 
 namespace Finale
@@ -33,7 +34,8 @@ static const float POND_X = 13.2f, POND_Y = 5.4f, POND_R = 2.6f;
 static const float HUT_X = 5.6f, HUT_Y = 11.8f;
 static const float HERMIT_X = 7.2f, HERMIT_Y = 12.6f;
 static const float BIRD_X = 10.4f, BIRD_Y = 6.7f;      // 호숫가 그루터기 위 (얼음 밖)
-static const float START_X = 15.0f, START_Y = 16.4f;
+static const float START_X = 13.4f, START_Y = 15.0f;      // 남쪽 길로 들어와 서는 곳
+static const float PORTAL_X = 14.6f, PORTAL_Y = 17.4f;    // 남쪽 길 — 밤나무 숲으로
 
 static const float PLAYER_SPEED = 3.8f;     // 눈길이라 마을보다 느리다
 static const float TALK_DIST = 1.9f;
@@ -76,6 +78,8 @@ static float g_Time;
 static float g_StageT;
 static bool  g_Key[256];
 static int   g_ChoiceSel;
+static int   g_Travel = -1;     // 남쪽 길을 밟았다 — 밤나무 숲으로
+static bool  g_Visited;         // 처음 들어올 때만 도착 대사
 
 struct Line
 {
@@ -355,6 +359,25 @@ protected:
 	virtual void OnRender(const RenderContext& rc, float sx, float sy);
 };
 
+// 남쪽 길 — 밤나무 숲으로 돌아가는 출입구
+class PortalActor : public Actor
+{
+public:
+	PortalActor(float x, float y)
+	{
+		static const ActorProfile prof = SceneGraph::RegisterActorProfile("finale_portal");
+		SetProfile(prof);
+		SetPosition(x, y);
+		SetBounds(80.0f, 80.0f, 160.0f, 40.0f);
+	}
+
+	float t = 0.0f;
+
+protected:
+	virtual void OnUpdate(float dt);
+	virtual void OnRender(const RenderContext& rc, float sx, float sy);
+};
+
 static SceneGraph   g_Scene;
 static PlayerActor* g_Player = 0;
 static TartuActor*  g_Tartu = 0;
@@ -362,6 +385,28 @@ static HermitActor* g_Hermit = 0;
 static BirdActor*   g_Bird = 0;
 
 // ---- Actor 구현 ---------------------------------------------------------------
+
+void PortalActor::OnUpdate(float dt)
+{
+	t += dt;
+	float dx = g_Player->GetX() - GetX(), dy = g_Player->GetY() - GetY();
+	if (dx * dx + dy * dy < 1.0f && !DialogOpen() && g_Stage <= F_TALKED && g_Travel < 0)
+		g_Travel = World::RG_FOREST;
+}
+
+void PortalActor::OnRender(const RenderContext&, float sx, float sy)
+{
+	float pulse = 0.5f + 0.5f * sinf(t * 3.0f);
+	R->DrawEllipse(sx, sy, 100.0f + pulse * 12.0f, 46.0f + pulse * 6.0f,
+		Fade(Col(1.0f, 0.84f, 0.52f), 0.14f + pulse * 0.08f));
+	R->DrawShadow(sx + 2.0f, sy, 22.0f, 10.0f, 0.3f, 0.2f);
+	R->DrawRect(sx, sy - 34.0f, 7.0f, 68.0f, Col(0.56f, 0.52f, 0.50f), Col(0.40f, 0.38f, 0.36f), 0.3f);
+	R->SetRotation(0.12f);
+	R->DrawRect(sx - 18.0f, sy - 58.0f, 54.0f, 18.0f, Col(0.66f, 0.64f, 0.62f), Col(0.50f, 0.48f, 0.46f),
+		0.15f, 0.2f);
+	R->ClearRotation();
+	R->DrawEllipse(sx - 4.0f, sy - 72.0f, 26.0f, 8.0f, Col(0.96f, 0.97f, 1.0f));   // 눈 얹힘
+}
 
 void HermitActor::OnUpdate(float)
 {
@@ -629,6 +674,8 @@ void Reset()
 		g_Blockers.push_back(b);
 	}
 
+	root->AddChild(new PortalActor(PORTAL_X, PORTAL_Y));
+
 	g_Player = new PlayerActor();
 	g_Player->SetPosition(START_X, START_Y);
 	root->AddChild(g_Player);
@@ -638,9 +685,48 @@ void Reset()
 
 	g_Scene.Flush();
 
-	Say(0, L"눈 덮인 공터. 굴뚝에서 연기가 오르는 오두막이 하나 있다.",
-		L"타르투가 코를 킁킁대더니, 꼬리를 세우고 오두막 쪽을 본다.");
+	// 이미 진실을 들었으면 (불러오기) 꿀새가 호숫가에 있다
+	if (World::S().hermitTold) g_Stage = F_TALKED;
+	g_Visited = false;
+	g_Travel = -1;
 	Profiler::Event("finale.reset", "\"ok\":1");
+}
+
+void Enter(int entry)
+{
+	float x = START_X, y = START_Y;
+	if (entry == World::EN_LOAD && Walkable(World::S().posX, World::S().posY))
+	{
+		x = World::S().posX;
+		y = World::S().posY;
+	}
+	g_Player->SetPosition(x, y);
+	g_Tartu->SetPosition(x + 0.8f, y + 0.6f);
+	for (int i = 0; i < 256; ++i) g_Key[i] = false;
+	g_Travel = -1;
+	if (World::S().hermitTold && g_Stage < F_TALKED) g_Stage = F_TALKED;
+	if (!g_Visited)
+	{
+		g_Visited = true;
+		g_Lines.clear();
+		g_LineIdx = 0;
+		Say(0, L"눈 덮인 공터. 굴뚝에서 연기가 오르는 오두막이 하나 있다.",
+			L"타르투가 코를 킁킁대더니, 꼬리를 세우고 오두막 쪽을 본다.");
+	}
+}
+
+int TakeTravel()
+{
+	int t = g_Travel;
+	g_Travel = -1;
+	return t;
+}
+
+void SyncToWorld()
+{
+	if (!g_Player) return;
+	World::S().posX = g_Player->GetX();
+	World::S().posY = g_Player->GetY();
 }
 
 int Result()
@@ -650,11 +736,21 @@ int Result()
 
 static void TalkToHermit()
 {
+	if (!World::S().noteFound)
+	{
+		// 단서 없이는 문을 열지 않는다 — 어머니의 쪽지가 이 지역의 열쇠다
+		Say(L"오스카", L"...외지 꼬마가 이 눈 속까지 뭐 하러 왔나.",
+			L"협회 견습? 협회 사람하고는 할 얘기 없다. 돌아가라.");
+		Say(0, L"오두막 문이 닫혔다. 무언가 — 이 사람에게 내밀 것이 필요하다.",
+			L"(밤나무 숲 우두머리의 빈터에 단서가 있다)");
+		return;
+	}
 	if (g_Stage != F_ARRIVE)
 	{
 		Say(L"오스카", L"꿀새는 호숫가 그루터기에 있다.", L"잡든 놓아주든, 네가 정해라. 네 요리니까.");
 		return;
 	}
+	Say(0, L"리노는 말없이 낡은 쪽지를 내밀었다. 「북부 숲의 오스카에게. — 엘레나」");
 	Say(L"오스카", L"...엘레나의 아이로구나. 눈매가 똑같다.");
 	Say(L"리노", L"어머니가 딱 한 번 만들어 준 요리가 있어요.", L"그게 뭔지 알고 싶어서 왔어요.");
 	Say(L"오스카", L"황혼꿀새 수프다.", L"해 질 녘에만 우는 새. 그 꿀샘의 맛은 세상 어디에도 없지.");
@@ -681,6 +777,7 @@ static void AdvanceDialog()
 	{
 		g_Stage = F_TALKED;
 		g_StageT = 0.0f;
+		World::S().hermitTold = true;
 	}
 	g_After = AFTER_NONE;
 }
@@ -757,6 +854,7 @@ void Update(float dt)
 	g_Time += dt;
 	g_StageT += dt;
 	g_Scene.Update(dt);
+	if (g_Stage <= F_TALKED) World::S().playTime += dt;
 
 	if (g_Stage == F_RELEASING && g_StageT > 4.8f) g_Stage = F_DONE;
 	if (g_Stage == F_CATCHING && g_StageT > 3.2f) g_Stage = F_DONE;
@@ -788,7 +886,9 @@ static void DrawUI()
 
 	// ---- 목표 ----
 	const wchar_t* obj = 0;
-	if (g_Stage == F_ARRIVE) obj = L"오두막의 은둔 요리사를 찾는다";
+	if (g_Stage == F_ARRIVE)
+		obj = World::S().noteFound ? L"오두막의 은둔 요리사를 찾는다"
+			: L"오스카에게 내밀 단서가 없다 — 밤나무 숲 우두머리의 빈터로";
 	else if (g_Stage == F_TALKED) obj = L"호숫가 그루터기의 황혼꿀새에게 간다";
 	if (obj && !DialogOpen())
 	{
@@ -798,6 +898,7 @@ static void DrawUI()
 		R->DrawLabel(36.0f, 30.0f, obj, UI_TEXT, FONT_BODY);
 	}
 	R->DrawLabel(W - 150.0f, 30.0f, L"북부 숲", Fade(UI_ICE, 0.8f), FONT_BODY);
+	R->DrawLabel(W - 150.0f, 60.0f, L"M  지도", Fade(UI_DIM, 0.8f), FONT_SMALL);
 
 	// ---- 상호작용 안내 ----
 	if (!DialogOpen() && g_Stage <= F_TALKED)

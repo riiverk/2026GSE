@@ -16,6 +16,7 @@
 #include "Profiler.h"
 #include "Sim/SimWorld.h"
 #include "Cast.h"
+#include "World.h"
 
 // =============================================================================
 // 그랑 구스토 — 튜토리얼 레벨 (고향 마을)
@@ -110,7 +111,8 @@ enum EntType
 	E_FENCE, E_VINE, E_REED, E_POT, E_NPC, E_HERB, E_MONSTER, E_BEAST,
 	E_TENT, E_WAGON, E_STALL, E_CAMPFIRE,
 	E_INSPECTOR,   // 협회 심사관 베르나르 — 요리가 끝나면 솥 옆에 나타난다
-	E_DEPART       // 떠나는 마차 — 동쪽 문 밖. 1막의 끝
+	E_DEPART,      // 떠나는 마차 — 동쪽 문 밖. 1막의 끝, 그 뒤로는 숲으로 가는 역마차
+	E_ROADSIGN     // 동쪽 길 끝 이정표 — "밤나무 숲". 열린 세계의 경계
 };
 
 // E_HOUSE 의 data. 0..99 는 주택 번호, 그 위는 특수 건물
@@ -194,7 +196,12 @@ static Dialog g_Dlg;
 static bool   g_DlgOpen;
 static std::vector<Dialog> g_DlgQueue;   // 이어지는 쪽. E 로 넘긴다
 static bool   g_DepartOnClose;          // 마지막 쪽을 닫으면 1막이 끝난다
-static bool   g_ActDone;
+static int    g_Travel = -1;            // 마을을 떠난다 — 갈 지역 (World::Region)
+
+// 동쪽 길 끝 — 밤나무 숲으로 이어진다. 허가증이 있어야 지나간다
+static const float EAST_EXIT_X = 150.5f;
+static const float EAST_ROAD_Y = 113.8f;
+static const float EAST_ARRIVE_X = 146.0f;   // 숲에서 돌아오면 서는 곳
 
 static void OpenDialog(const wchar_t* who, const wchar_t* a,
 	const wchar_t* b = 0, const wchar_t* c = 0)
@@ -452,6 +459,13 @@ static int        g_HomeRegion = -1;
 static int     g_NoticeSeen;
 static wchar_t g_NoticeText[160];
 static float   g_NoticeT;
+
+// 시뮬레이션 알림과 같은 자리에 게임 쪽 알림을 띄운다
+static void ShowNotice(const wchar_t* text)
+{
+	wcsncpy_s(g_NoticeText, 160, text, _TRUNCATE);
+	g_NoticeT = 4.0f;
+}
 
 // -----------------------------------------------------------------------------
 // 유틸
@@ -775,6 +789,7 @@ static void BuildVillage()
 	// 심사관의 마차 — 문 바로 밖, 길 옆에 댔다 (길을 막으면 주민 경로가 꼬인다)
 	AddEnt(E_DEPART, 142.6f, 111.0f, 0);
 	BlockTile(142, 111);
+	AddEnt(E_ROADSIGN, EAST_EXIT_X + 0.4f, EAST_ROAD_Y - 1.6f, 0);
 
 	// 포도밭 이랑 (기존 배치를 넓힌 밭에 맞춰 반복)
 	for (int r2 = 0; r2 < 7; ++r2)
@@ -1840,7 +1855,7 @@ void Reset()
 	g_Quest       = Q_TALK;
 	g_DlgQueue.clear();
 	g_DepartOnClose = false;
-	g_ActDone     = false;
+	g_Travel      = -1;
 	g_TomatoCount = 0;
 	g_HerbCount   = 0;
 	g_CatchCount  = 0;
@@ -2154,6 +2169,70 @@ void Update(float dt)
 	UpdateMonsters(dt);
 	if (!g_DlgOpen) UpdateAgents(dt);
 	PollNotices(dt);
+
+	// ---- 열린 세계: 동쪽 길 끝은 밤나무 숲 ----
+	if (!g_DlgOpen && g_PlayerX > EAST_EXIT_X && fabsf(g_PlayerY - EAST_ROAD_Y) < 5.0f && g_Travel < 0)
+	{
+		if (World::S().licensed)
+		{
+			g_Travel = World::RG_FOREST;
+		}
+		else
+		{
+			// 허가증 전에는 마을 밖 사냥이 금지다 — 진행 게이트는 협회 (기획서 2.3)
+			g_PlayerX = EAST_EXIT_X - 0.8f;
+			ShowNotice(L"협회 허가증 없이는 마을 밖에서 사냥할 수 없다.");
+		}
+	}
+	if (World::S().licensed) World::S().playTime += dt;
+	if (g_Quest > World::S().villageStage) World::S().villageStage = g_Quest;
+}
+
+int TakeTravel()
+{
+	int t = g_Travel;
+	g_Travel = -1;
+	return t;
+}
+
+void SyncToWorld()
+{
+	World::S().posX = g_PlayerX;
+	World::S().posY = g_PlayerY;
+	World::S().villageStage = g_Quest;
+}
+
+// 마을에 들어선다. 숲에서 돌아오면 동쪽 길, 불러오기면 저장한 자리
+void Enter(int entry)
+{
+	// 불러온 세이브의 진행 단계를 맞춘다 (허가증 이후만 저장되므로 Q_DONE)
+	if (World::S().licensed && g_Quest < Q_DONE)
+	{
+		g_Quest = Q_DONE;
+		g_ClearAt = -1.0f;
+		for (size_t i = 0; i < g_Ents.size(); ++i)
+			if (g_Ents[i].type == E_INSPECTOR) g_Ents[i].active = false;
+	}
+	if (entry == World::EN_FROM_FOREST)
+	{
+		g_PlayerX = EAST_ARRIVE_X;
+		g_PlayerY = EAST_ROAD_Y;
+		g_FaceX = -1.0f;
+		g_FaceY = 0.0f;
+	}
+	else if (entry == World::EN_LOAD && !IsBlocked(World::S().posX, World::S().posY) &&
+		World::S().posX > 0.0f)
+	{
+		g_PlayerX = World::S().posX;
+		g_PlayerY = World::S().posY;
+	}
+	for (int i = 0; i < 256; ++i) g_Key[i] = false;
+	g_DlgOpen = false;
+	g_DlgQueue.clear();
+	g_Travel = -1;
+	// 타르투도 곁으로
+	g_TartuX = g_PlayerX + 0.8f;
+	g_TartuY = g_PlayerY + 0.6f;
 }
 
 // -----------------------------------------------------------------------------
@@ -2175,9 +2254,9 @@ static int FindInteractable()
 		if (e.type == E_HERB)    usable = true;
 		if (e.type == E_MONSTER) usable = true;
 		if (e.type == E_BEAST)   usable = (g_Quest == Q_BEAST);
-		if (e.type == E_POT)     usable = (g_Quest == Q_COOK);
+		if (e.type == E_POT)     usable = (g_Quest == Q_COOK || g_Quest == Q_DONE);
 		if (e.type == E_INSPECTOR) usable = true;
-		if (e.type == E_DEPART)  usable = (g_Quest == Q_DEPART);
+		if (e.type == E_DEPART)  usable = (g_Quest == Q_DEPART || g_Quest == Q_DONE);
 		if (!usable) continue;
 
 		float dx = e.x - g_PlayerX;
@@ -2197,9 +2276,9 @@ static const wchar_t* InteractLabel(int idx)
 	case E_HERB:    return L"[E]  채집";
 	case E_MONSTER: return L"[E]  사냥";
 	case E_BEAST:   return L"[E]  사냥";
-	case E_POT:     return L"[E]  요리";
+	case E_POT:     return (g_Quest == Q_DONE) ? L"[E]  솥 앞에서 쉰다 (저장)" : L"[E]  요리";
 	case E_INSPECTOR: return L"[E]  대화";
-	case E_DEPART:  return L"[E]  마차에 오른다";
+	case E_DEPART:  return (g_Quest == Q_DONE) ? L"[E]  역마차 — 밤나무 숲으로" : L"[E]  마차에 오른다";
 	default:        return 0;
 	}
 }
@@ -2420,7 +2499,12 @@ void Interact()
 		{
 			g_DepartOnClose = false;
 			g_Quest = Q_DONE;
-			g_ActDone = true;
+			World::S().licensed = true;
+			World::S().villageStage = Q_DONE;
+			g_Travel = World::RG_FOREST;
+			// 심사관은 마차와 함께 떠났다
+			for (size_t i = 0; i < g_Ents.size(); ++i)
+				if (g_Ents[i].type == E_INSPECTOR) g_Ents[i].active = false;
 		}
 		return;
 	}
@@ -2433,6 +2517,25 @@ void Interact()
 	if (e.type == E_INSPECTOR)
 	{
 		TalkToInspector();
+		return;
+	}
+
+	if (e.type == E_POT && g_Quest == Q_DONE)
+	{
+		// 가게는 거점이자 세이브 포인트 (기획서 5.3)
+		World::S().region = World::RG_VILLAGE;
+		World::S().villageStage = g_Quest;
+		World::S().posX = g_PlayerX;
+		World::S().posY = g_PlayerY;
+		bool ok = World::Save();
+		OpenDialog(0, L"어머니의 솥 앞에 잠시 앉았다. 불씨가 아직 따뜻하다.",
+			ok ? L"— 여기까지의 여정을 기록했다 (저장)." : L"— 기록하지 못했다 (save.txt 를 쓸 수 없다).", 0);
+		return;
+	}
+
+	if (e.type == E_DEPART && g_Quest == Q_DONE)
+	{
+		g_Travel = World::RG_FOREST;
 		return;
 	}
 
@@ -3710,6 +3813,26 @@ static void DrawEntity(const Entity& e, float sx, float sy)
 	case E_CAMPFIRE: DrawCampfire(sx, sy); break;
 	case E_NPC:      DrawAgent(g_Agents[e.data], sx, sy); break;
 	case E_INSPECTOR: DrawInspector(e, sx, sy); break;
+	case E_ROADSIGN:
+	{
+		// 길 끝의 이정표. 허가증을 받으면 길에 빛이 깔린다
+		if (World::S().licensed)
+		{
+			float pulse = 0.5f + 0.5f * sinf(g_Time * 3.0f);
+			// 이정표는 길 가장자리, 빛은 길 한가운데 (월드 -0.4, +1.6 = 화면 -72, +22)
+			R->DrawEllipse(sx - 72.0f, sy + 22.0f, 120.0f + pulse * 14.0f, 54.0f + pulse * 7.0f,
+				Fade(Col(1.0f, 0.86f, 0.50f), 0.14f + pulse * 0.08f));
+		}
+		R->DrawShadow(sx + 2.0f, sy, 22.0f, 10.0f, 0.3f, 0.2f);
+		R->DrawRect(sx, sy - 34.0f, 7.0f, 68.0f, Col(0.56f, 0.40f, 0.26f), Col(0.38f, 0.26f, 0.16f), 0.3f);
+		R->SetRotation(-0.12f);
+		R->DrawRect(sx + 18.0f, sy - 58.0f, 54.0f, 18.0f, Col(0.74f, 0.56f, 0.36f),
+			Col(0.56f, 0.40f, 0.24f), 0.15f, 0.2f);
+		R->ClearRotation();
+		R->DrawTriangle(sx + 50.0f, sy - 62.0f, 12.0f, 18.0f, Col(0.74f, 0.56f, 0.36f),
+			Col(0.56f, 0.40f, 0.24f));
+		break;
+	}
 	case E_DEPART:
 		DrawWagon(e, sx, sy);
 		if (g_Quest == Q_DEPART)
@@ -3850,8 +3973,11 @@ static void ObjectiveText(wchar_t* out, int cap)
 		swprintf_s(out, cap, L"동쪽 문 밖, 심사관의 마차로 (광장에서 동쪽 시장 너머)");
 		break;
 	default:
-		swprintf_s(out, cap, L"출발");
+	{
+		const wchar_t* w = World::MainObjective();
+		swprintf_s(out, cap, L"%ls", w ? w : L"동쪽 길 끝에서 밤나무 숲으로");
 		break;
+	}
 	}
 }
 
@@ -4164,11 +4290,6 @@ static void DrawDayTint()
 // 타이틀 배경 모드 — 카메라를 따로 두고 리노·UI 를 그리지 않는다
 static bool  g_Backdrop;
 static float g_BackCamX, g_BackCamY;
-
-bool ActComplete()
-{
-	return g_ActDone;
-}
 
 void UpdateBackdrop(float dt)
 {

@@ -18,8 +18,12 @@ namespace Game
 	void SetKey(unsigned char key, bool down);
 	void Interact();
 
-	// Act 1 is over: the player boarded the inspector's wagon.
-	bool ActComplete();
+	// Open world: the village is one region. Enter places the player for the
+	// way they came in (World::Entry). TakeTravel returns the region the player
+	// is leaving for (wagon or the east road end), or -1; reading clears it.
+	void Enter(int entry);
+	int  TakeTravel();
+	void SyncToWorld();          // position + quest stage into World (before saving)
 
 	// Title-screen backdrop: the village keeps living (residents, mobs) with
 	// no player input, and is drawn from a free camera without player or UI.

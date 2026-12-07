@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 class Renderer;
 
@@ -19,7 +19,12 @@ namespace Finale
 	};
 
 	void Init(Renderer* renderer, int screenW, int screenH);
-	void Reset();
+	void Reset();                 // 새 게임·불러오기. World 의 진행(오스카)을 반영한다
+
+	// 열린 세계의 한 지역으로서: 들어서기 / 떠날 곳 / 위치 기록
+	void Enter(int entry);        // World::Entry
+	int  TakeTravel();            // 남쪽 길을 밟았으면 World::RG_FOREST, 아니면 -1
+	void SyncToWorld();
 
 	void Update(float dt);
 	void Render();

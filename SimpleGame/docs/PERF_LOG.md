@@ -102,13 +102,16 @@
 |---|---|---|
 | `startup.models_load` | ms | 모델 캐시 로드/빌드 |
 | `startup.complete` | ms | main 시작부터 첫 프레임 직전까지 |
-| `level1.reset` | seed, rooms, monsters, props, actors, ms | 맵 생성 (2막 진입 시). 페이드로 까만 화면 뒤에서 일어난다 |
+| `level1.reset` | seed, map, chunks, ms | 숲 지형 생성 (새 게임·불러오기). 까만 화면 뒤에서 일어난다. 청크 내용은 여기서 만들지 않는다 |
 | `level1.ground_bake` | decor, decor_skipped, ms | 지면 장식(잡초·자갈) 정적 배치 기록 (맵마다 1회). skipped 는 곡선 경계 밖이라 안 심은 수 |
 | `render.terrain_upload` | tiles | 곡선 지형용 타일 종류 텍스처 업로드 (맵마다 1회) |
 | `render.static_batch_upload` | instances, bytes | 정적 배치 GPU 업로드 |
 | `text.atlas_reset` | reason | 글리프 아틀라스가 가득 차 비움. 한 프레임 글자가 깨질 수 있다 |
 | `scene.switch` | to | 씬 전환. to = title / cards / tutorial / level1 / finale / ending |
-| `finale.reset` | ok | 3막 북부 숲 초기화 |
+| `finale.reset` | ok | 북부 숲 초기화 (새 게임·불러오기) |
+| `world.travel` | to, entry | 지역 이동 (to = 0 마을 / 1 밤나무 숲 / 2 북부 숲) |
+| `world.save` / `world.load` | region, level / ok | 세이브 (지역 이동마다 자동 + 마을 솥) / 불러오기 |
+| `level1.stream` | cx, cy, loaded | 플레이어가 다른 청크로 넘어가 스트리밍이 돌았다. loaded 는 올라와 있는 청크 수 (보통 25) |
 | `finale.choice` | choice | 3막 선택 (catch / release) |
 | `ending.start` | ending | 엔딩 시작 (catch / release) |
 
@@ -190,6 +193,10 @@
 |---|---|---|---|
 | `level1.update` / `level1.render` / `level1.ui` | scope | 레벨 갱신 / 그리기 / UI | |
 | `level1.monster_sep_pairs` | counter | 몬스터 밀어내기 비교 횟수 (N²) | > 20,000 `QUADRATIC_GROWTH` → 공간 격자 필요 |
+| `level1.streaming` | scope | 청크 올리기/내리기 (청크 경계를 넘는 프레임에만) | > 4 ms 면 그 프레임이 히치 — 한 프레임에 한 줄씩 나눠 올린다 |
+| `level1.chunks_loaded` | gauge | 올라와 있는 청크 수 | 25 를 넘으면 내리기가 안 되고 있다 |
+| `level1.chunk_loads` / `chunk_unloads` | counter | 프레임마다 올린/내린 청크 | |
+| `level1.chunk_decor_bakes` / `chunk_decor_ms` / `chunk_decor_instances` | counter / sample / counter | 청크 바닥 장식 굽기 (청크가 처음 그려질 때) | |
 | `level1.monsters_alive` / `drops` / `float_texts` | gauge | 개체 수 | |
 | `level1.prop_cache_builds` / `prop_cache_instances` | counter | 프롭 도형 기록 (처음 화면에 들어올 때 1회) | 계속 나오면 캐시가 무효화되고 있다 |
 

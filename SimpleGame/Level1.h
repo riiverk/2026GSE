@@ -4,28 +4,32 @@ class Renderer;
 class JsonWriter;
 
 // -----------------------------------------------------------------------------
-// 레벨 1 — 사냥터
+// 밤나무 숲 (2막) — 열린 세계의 한 지역. 파일 이름은 처음 이름(레벨 1) 그대로
 //
-// 목적은 단순하다. 때리고, 줍고, 경험치를 쌓고, 오른 레벨만큼 스탯을 찍는다.
-// RPG 의 기본 루프가 한 바퀴 도는지 확인하는 레벨이다.
+// 때리고, 줍고, 경험치를 쌓고, 오른 레벨만큼 스탯을 찍는다. 192x192 숲 하나가
+// 고정 씨앗으로 만들어지고, 16x16 청크 단위로 플레이어 주변만 씬 그래프에
+// 올라온다 (청크 스트리밍). 서쪽 끝은 마을로, 북쪽 고개는 북부 숲으로 이어진다.
 //
-// 맵은 매 실행마다 무작위로 생성되며, BSP 로 나눈 공터를 부모가 자식끼리
-// 이어 주는 방식이라 구조적으로 고립 영역이 생기지 않는다. 생성 후에도
-// 플러드 필로 한 번 더 검증한다.
+// 진행(우두머리·쪽지)과 성장치(레벨·스탯·가방)는 World 에 있다. 숲을 떠날 때
+// SyncToWorld, 들어올 때 Enter 가 주고받는다.
 // -----------------------------------------------------------------------------
 namespace Level1
 {
 	void Init(Renderer* renderer, int screenW, int screenH);
-	void Reset(unsigned int seed);      // seed 0 이면 시간 기반
+	void Reset(unsigned int seed);      // 숲을 처음부터 다시 짠다 (새 게임·불러오기). 씨앗은 고정
+
+	// 숲에 들어선다. entry 는 World::Entry (어느 길로 왔나)
+	void Enter(int entry);
+	// 성장치·위치를 World 에 적는다 (떠나기 전, 저장하기 전)
+	void SyncToWorld();
+	// 출입구를 밟았으면 갈 지역 (World::Region), 아니면 -1. 읽으면 지운다
+	int  TakeTravel();
 
 	void Update(float dt);
 	void Render();
 
 	void SetKey(unsigned char key, bool down);
 	void KeyPressed(unsigned char key);
-
-	// 2막 끝 — 재료를 모으고 우두머리를 잡은 뒤 북쪽 길 표지에 닿았다
-	bool IsComplete();
 
 	// 모니터 (Tools/monitor.html) — 열린 "maps" 배열에 이 맵 객체를 붙인다
 	void WriteMonitorMap(JsonWriter& w, bool active);
