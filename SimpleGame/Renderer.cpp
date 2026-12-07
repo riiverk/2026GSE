@@ -151,6 +151,7 @@ void Renderer::Initialize(int windowSizeX, int windowSizeY)
 		m_GroundProg = (GLuint)ground;
 		m_gTypes     = glGetUniformLocation(m_GroundProg, "u_Types");
 		m_gMapSize   = glGetUniformLocation(m_GroundProg, "u_MapSize");
+		m_gOrigin    = glGetUniformLocation(m_GroundProg, "u_Origin");
 		m_gScreen    = glGetUniformLocation(m_GroundProg, "u_Screen");
 		m_gOffset    = glGetUniformLocation(m_GroundProg, "u_Offset");
 		m_gZoom      = glGetUniformLocation(m_GroundProg, "u_Zoom");
@@ -1107,6 +1108,7 @@ void Renderer::DrawTerrain(TerrainLayer& t, float offX, float offY, float tileW,
 	glBindTexture(GL_TEXTURE_2D, t.m_Tex);
 	glUniform1i(m_gTypes, 0);
 	glUniform2i(m_gMapSize, t.m_W, t.m_H);
+	glUniform2i(m_gOrigin, t.m_OriginX, t.m_OriginY);
 	glUniform2f(m_gScreen, tw, th);
 	glUniform2f(m_gOffset, offX, offY);
 	glUniform1f(m_gZoom, m_WorldScale);

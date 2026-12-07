@@ -163,7 +163,7 @@ static void ArriveRegion(int region, int entry)
 	static const wchar_t* const SUB[World::RG_COUNT] =
 	{
 		L"어머니의 부엌이 있는 곳",
-		L"알밤멧돼지와 토마토마의 숲",
+		L"끝없이 이어지는 숲. 깊이 들어갈수록 미식종이 세진다",
 		L"눈과 꿀 냄새. 가장 오래된 맛이 남은 곳"
 	};
 	Story::ShowBanner(World::RegionName(region), SUB[region]);
