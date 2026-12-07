@@ -1539,7 +1539,7 @@ static void OnBossCaught(const MonsterActor& m)
 	Say(0, L"우두머리가 지키던 덤불 속에 낡은 쪽지가 끼어 있었다.",
 		L"「북부 숲의 오스카에게. — 엘레나」  어머니의 글씨다.");
 	Say(0, L"북부 숲은 이 숲 북쪽 고개 너머다.",
-		World::S().prog.level < World::NORTH_MIN_LEVEL
+		g_Player->level < World::NORTH_MIN_LEVEL
 			? L"고개는 몹시 춥다고 한다. 미식종을 더 먹어 몸을 단련해야 넘을 수 있다 (레벨 4)."
 			: L"지금 몸이면 고개의 추위도 견딜 만하다.");
 	g_AfterDialog = AD_RIVAL_LEAVE;
@@ -2147,6 +2147,8 @@ void Update(float dt)
 		g_Scene.Update(dt);
 		World::S().playTime += dt;
 	}
+	// 목표 문구·지도가 지금 레벨을 보게 매 프레임 적는다 (정수 몇 개라 싸다)
+	SyncToWorld();
 	PROFILE_GAUGE("level1.chunks_loaded", g_ChunksLoaded);
 
 	PROFILE_GAUGE("level1.monsters_alive", g_MonGroup->GetChildren().size());
