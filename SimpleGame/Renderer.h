@@ -104,6 +104,11 @@ public:
 	// sharpness: blend exponent (higher = crisper borders).
 	void SetShape(float warp, float sharpness) { m_Warp = warp; m_Sharp = sharpness; }
 
+	// World tile coordinate of texel (0,0). Lets an endless map upload only a
+	// window around the player; the shader keeps its noise in world space so
+	// borders do not jump when the window moves. Default (0,0).
+	void SetOrigin(int x, int y) { m_OriginX = x; m_OriginY = y; }
+
 	int Width() const { return m_W; }
 	int Height() const { return m_H; }
 
@@ -116,6 +121,8 @@ private:
 	int    m_WaterType;
 	float  m_Warp;
 	float  m_Sharp;
+	int    m_OriginX = 0;
+	int    m_OriginY = 0;
 	GLuint m_Tex;
 	bool   m_Dirty;
 };
@@ -380,6 +387,7 @@ private:
 
 	// Terrain program
 	GLuint m_GroundProg = 0;
+	GLint  m_gOrigin = -1;
 	GLint  m_gTypes = -1, m_gMapSize = -1, m_gScreen = -1, m_gOffset = -1, m_gZoom = -1,
 		m_gTile = -1, m_gTime = -1, m_gColors = -1, m_gTypeCount = -1, m_gWater = -1,
 		m_gWarp = -1, m_gSharp = -1, m_gHaze = -1;

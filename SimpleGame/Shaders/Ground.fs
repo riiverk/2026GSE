@@ -15,7 +15,8 @@
 layout(location = 0) out vec4 FragColor;
 
 uniform sampler2D u_Types;     // R8, tile type index / 255, NEAREST
-uniform ivec2     u_MapSize;   // tiles
+uniform ivec2     u_MapSize;   // tiles in the uploaded window
+uniform ivec2     u_Origin;    // world tile coordinate of texel (0,0) (endless maps upload a window)
 uniform vec2      u_Screen;    // render target size (px)
 uniform vec2      u_Offset;    // screen position of world (0,0), before zoom
 uniform float     u_Zoom;      // world zoom around the screen centre
@@ -55,7 +56,7 @@ float Noise(vec2 x)
 
 int TypeAt(ivec2 c)
 {
-	c = clamp(c, ivec2(0), u_MapSize - ivec2(1));
+	c = clamp(c - u_Origin, ivec2(0), u_MapSize - ivec2(1));
 	return int(texelFetch(u_Types, c, 0).r * 255.0 + 0.5);
 }
 
@@ -73,7 +74,8 @@ void main()
 	// Soft edge where the map ends, one pixel wide, so the big diamond outline
 	// is anti-aliased against the sky.
 	vec2  fw   = fwidth(w);
-	float edge = min(min(w.x, w.y), min(float(u_MapSize.x) - w.x, float(u_MapSize.y) - w.y));
+	vec2  wl   = w - vec2(u_Origin);   // window-local; the edge is off screen for a moving window
+	float edge = min(min(wl.x, wl.y), min(float(u_MapSize.x) - wl.x, float(u_MapSize.y) - wl.y));
 	float cover = clamp(edge / max(max(fw.x, fw.y), 1e-4), 0.0, 1.0);
 	if (cover <= 0.0) discard;
 
