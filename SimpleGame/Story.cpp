@@ -9,6 +9,7 @@
 #include "Renderer.h"
 #include "Cast.h"
 #include "Game.h"
+#include "World.h"
 #include "Profiler.h"
 
 namespace Story
@@ -48,11 +49,23 @@ static int   g_TitlePage;
 static int   g_TitleSel;
 static int   g_SpSign = -2;
 
-static const wchar_t* const MAIN_ITEMS[] =
+// 메인 메뉴. 세이브가 있으면 맨 위에 "이어하기"
+enum MainItem { MI_CONTINUE = 0, MI_NEW, MI_CHAPTER, MI_HELP, MI_QUIT };
+static const wchar_t* const MAIN_LABELS[] =
 {
-	L"새로 시작", L"장 선택", L"조작법", L"게임 종료"
+	L"이어하기", L"새로 시작", L"장 선택", L"조작법", L"게임 종료"
 };
-static const int MAIN_COUNT = 4;
+static bool g_HasSave;
+
+static int MainCount()
+{
+	return g_HasSave ? 5 : 4;
+}
+
+static int MainItemAt(int i)
+{
+	return g_HasSave ? i : i + 1;
+}
 
 static const wchar_t* const CHAPTER_ITEMS[] =
 {
@@ -65,6 +78,7 @@ void TitleOpen()
 	g_TitleT = 0.0f;
 	g_TitlePage = TP_MAIN;
 	g_TitleSel = 0;
+	g_HasSave = World::HasSave();
 	// 마을은 처음부터. 타이틀 배경이 곧 1막의 첫 장면이다
 	Game::Reset();
 }
@@ -75,10 +89,11 @@ void TitleUpdate(float dt)
 	Game::UpdateBackdrop(dt);
 }
 
-static void DrawMenu(const wchar_t* const* items, int count, float x, float y)
+static void DrawMenu(const wchar_t* const* items, int count, float x, float y, bool main = false)
 {
 	for (int i = 0; i < count; ++i)
 	{
+		const wchar_t* label = main ? MAIN_LABELS[MainItemAt(i)] : items[i];
 		bool sel = (i == g_TitleSel);
 		float yy = y + i * 46.0f;
 		if (sel)
@@ -88,7 +103,7 @@ static void DrawMenu(const wchar_t* const* items, int count, float x, float y)
 				Fade(Col(1.0f, 0.86f, 0.55f), 0.16f * pulse), 0.45f);
 			R->DrawDiamond(x - 4.0f, yy + 12.0f, 12.0f, 12.0f, Fade(UI_GOLD, pulse));
 		}
-		R->DrawLabel(x + 14.0f, yy, items[i], sel ? UI_GOLD : UI_TEXT, FONT_BODY);
+		R->DrawLabel(x + 14.0f, yy, label, sel ? UI_GOLD : UI_TEXT, FONT_BODY);
 	}
 }
 
@@ -135,7 +150,7 @@ void TitleRender()
 	float my = 380.0f;
 	if (g_TitlePage == TP_MAIN)
 	{
-		DrawMenu(MAIN_ITEMS, MAIN_COUNT, 84.0f, my);
+		DrawMenu(0, MainCount(), 84.0f, my - (g_HasSave ? 46.0f : 0.0f), true);
 	}
 	else if (g_TitlePage == TP_CHAPTER)
 	{
@@ -144,20 +159,21 @@ void TitleRender()
 	}
 	else
 	{
-		DrawPanel(250.0f, my + 104.0f, 420.0f, 252.0f, 0.86f);
+		DrawPanel(250.0f, my + 120.0f, 420.0f, 284.0f, 0.86f);
 		static const wchar_t* const HELP[] =
 		{
 			L"W A S D          이동 (화면 기준)",
 			L"E                  대화 · 상호작용 · 공격",
-			L"Space            공격 (사냥터)",
+			L"Space            공격 (밤나무 숲)",
 			L"G                  감사 의례 (포획 직후)",
-			L"Tab               능력치 (사냥터)",
+			L"Tab               능력치 (밤나무 숲)",
+			L"M                  지도",
 			L"↑ ↓  Enter      선택",
 			L"ESC               일시정지",
 		};
-		for (int i = 0; i < 7; ++i)
+		for (int i = 0; i < 8; ++i)
 			R->DrawLabel(64.0f, my + 2.0f + i * 30.0f, HELP[i], UI_TEXT, FONT_SMALL);
-		R->DrawLabel(64.0f, my + 214.0f, L"[E]  돌아가기", UI_DIM, FONT_SMALL);
+		R->DrawLabel(64.0f, my + 246.0f, L"[E]  돌아가기", UI_DIM, FONT_SMALL);
 	}
 
 	R->DrawLabel(70.0f, H - 40.0f, L"한국공학대학교 게임소프트웨어공학  ·  2026",
@@ -172,7 +188,7 @@ int TitleKey(int key)
 		return TA_NONE;
 	}
 
-	int count = (g_TitlePage == TP_MAIN) ? MAIN_COUNT : CHAPTER_COUNT;
+	int count = (g_TitlePage == TP_MAIN) ? MainCount() : CHAPTER_COUNT;
 	if (key == KEY_UP || key == 'w' || key == 'W')
 	{
 		g_TitleSel = (g_TitleSel + count - 1) % count;
@@ -185,19 +201,20 @@ int TitleKey(int key)
 	}
 	if (key == 27)
 	{
-		if (g_TitlePage == TP_CHAPTER) { g_TitlePage = TP_MAIN; g_TitleSel = 1; return TA_NONE; }
+		if (g_TitlePage == TP_CHAPTER) { g_TitlePage = TP_MAIN; g_TitleSel = g_HasSave ? 2 : 1; return TA_NONE; }
 		return TA_QUIT;
 	}
 	if (!IsConfirm(key)) return TA_NONE;
 
 	if (g_TitlePage == TP_MAIN)
 	{
-		switch (g_TitleSel)
+		switch (MainItemAt(g_TitleSel))
 		{
-		case 0: return TA_NEW;
-		case 1: g_TitlePage = TP_CHAPTER; g_TitleSel = 0; return TA_NONE;
-		case 2: g_TitlePage = TP_HELP; return TA_NONE;
-		default: return TA_QUIT;
+		case MI_CONTINUE: return TA_CONTINUE;
+		case MI_NEW:      return TA_NEW;
+		case MI_CHAPTER:  g_TitlePage = TP_CHAPTER; g_TitleSel = 0; return TA_NONE;
+		case MI_HELP:     g_TitlePage = TP_HELP; return TA_NONE;
+		default:          return TA_QUIT;
 		}
 	}
 	switch (g_TitleSel)
@@ -205,7 +222,7 @@ int TitleKey(int key)
 	case 0: return TA_ACT1;
 	case 1: return TA_ACT2;
 	case 2: return TA_ACT3;
-	default: g_TitlePage = TP_MAIN; g_TitleSel = 1; return TA_NONE;
+	default: g_TitlePage = TP_MAIN; g_TitleSel = g_HasSave ? 2 : 1; return TA_NONE;
 	}
 }
 
@@ -586,6 +603,128 @@ int PauseKey(int key)
 		return PA_QUIT;
 	}
 	return PA_NONE;
+}
+
+// =============================================================================
+// 지역 이름 띠
+// =============================================================================
+
+static const wchar_t* g_BannerName = 0;
+static const wchar_t* g_BannerSub = 0;
+static float g_BannerT = -1.0f;
+static const float BANNER_TIME = 3.2f;
+
+void ShowBanner(const wchar_t* name, const wchar_t* sub)
+{
+	g_BannerName = name;
+	g_BannerSub = sub;
+	g_BannerT = 0.0f;
+}
+
+void UpdateBanner(float dt)
+{
+	if (g_BannerT >= 0.0f)
+	{
+		g_BannerT += dt;
+		if (g_BannerT > BANNER_TIME) g_BannerT = -1.0f;
+	}
+}
+
+void DrawBanner()
+{
+	if (g_BannerT < 0.0f || !g_BannerName || R == 0) return;
+	float a = g_BannerT < 0.5f ? g_BannerT / 0.5f : 1.0f;
+	if (g_BannerT > BANNER_TIME - 0.8f) a = (BANNER_TIME - g_BannerT) / 0.8f;
+	const float W = (float)SCR_W;
+	float y = 96.0f;
+	R->DrawRect(W * 0.5f, y + 26.0f, 520.0f, 84.0f, Fade(Col(0.06f, 0.05f, 0.05f), 0.45f * a), 0.5f);
+	R->DrawLabelCentered(W * 0.5f, y, g_BannerName, Fade(UI_GOLD, a), FONT_TITLE);
+	R->DrawRect(W * 0.5f, y + 42.0f, 180.0f * a, 2.0f, Fade(UI_GOLD, 0.7f * a), 0.5f);
+	if (g_BannerSub)
+		R->DrawLabelCentered(W * 0.5f, y + 50.0f, g_BannerSub, Fade(UI_DIM, a), FONT_SMALL);
+}
+
+// =============================================================================
+// 지도
+// =============================================================================
+
+void DrawWorldMap(int current, float t)
+{
+	if (R == 0) return;
+	const float W = (float)SCR_W, H = (float)SCR_H;
+	const World::State& ws = World::S();
+
+	R->DrawRect(W * 0.5f, H * 0.5f, W + 4.0f, H + 4.0f, Fade(Col(0.04f, 0.03f, 0.03f), 0.62f), 0.0f);
+	// 양피지
+	R->DrawRect(W * 0.5f, H * 0.5f, 900.0f, 560.0f, Col(0.90f, 0.84f, 0.70f), Col(0.80f, 0.72f, 0.56f),
+		0.04f, 0.25f);
+	const Col INK(0.30f, 0.22f, 0.16f);
+	const Col INK_DIM(0.48f, 0.40f, 0.32f);
+	R->DrawLabelCentered(W * 0.5f, H * 0.5f - 252.0f, L"지도", INK, FONT_TITLE);
+
+	// 지역 자리 (지도 위 좌표). 마을 — 서쪽, 숲 — 가운데, 북부 숲 — 북쪽 위
+	const float PX[3] = { W * 0.5f - 280.0f, W * 0.5f + 20.0f, W * 0.5f + 150.0f };
+	const float PY[3] = { H * 0.5f + 90.0f, H * 0.5f + 40.0f, H * 0.5f - 150.0f };
+	const Col RCOL[3] = { Col(0.86f, 0.56f, 0.36f), Col(0.42f, 0.56f, 0.36f), Col(0.62f, 0.74f, 0.88f) };
+
+	// 길 — 점선. 막힌 길은 흐리게
+	bool open01 = ws.licensed;
+	bool open12 = ws.licensed && ws.prog.level >= World::NORTH_MIN_LEVEL;
+	for (int seg = 0; seg < 2; ++seg)
+	{
+		float ax = PX[seg], ay = PY[seg], bx = PX[seg + 1], by = PY[seg + 1];
+		bool open = seg == 0 ? open01 : open12;
+		for (int i = 1; i < 14; ++i)
+		{
+			float u = i / 14.0f;
+			R->DrawEllipse(ax + (bx - ax) * u, ay + (by - ay) * u, 6.0f, 6.0f,
+				Fade(open ? INK : INK_DIM, open ? 0.85f : 0.35f));
+		}
+	}
+
+	int target = World::ObjectiveRegion();
+	for (int r = 0; r < 3; ++r)
+	{
+		float x = PX[r], y = PY[r];
+		R->DrawEllipse(x, y, 150.0f, 92.0f, Shade(RCOL[r], 1.0f), Shade(RCOL[r], 0.8f));
+		R->DrawLabelCentered(x, y - 14.0f, World::RegionName(r), INK, FONT_BODY);
+
+		const wchar_t* note = 0;
+		if (r == World::RG_VILLAGE) note = L"어머니의 가게 · 솥에서 저장";
+		else if (r == World::RG_FOREST)
+			note = !ws.licensed ? L"협회 허가증이 있어야 들어간다"
+				: (ws.bossCaught ? L"우두머리  포획 ✓" : L"우두머리 알밤멧돼지 (동쪽 빈터)");
+		else
+			note = !ws.licensed ? L"???"
+				: (ws.prog.level < World::NORTH_MIN_LEVEL ? L"고개가 너무 춥다 — 레벨 4"
+				: (!ws.noteFound ? L"은둔 요리사 — 단서가 필요하다"
+				: (ws.hermitTold ? L"호숫가의 황혼꿀새" : L"은둔 요리사 오스카")));
+		R->DrawLabelCentered(x, y + 56.0f, note, INK_DIM, FONT_SMALL);
+
+		if (r == current)
+		{
+			float b = fabsf(sinf(t * 3.0f)) * 6.0f;
+			R->SetRotation(3.14159265f);
+			R->DrawTriangle(x, y - 66.0f - b, 18.0f, 16.0f, Col(0.80f, 0.24f, 0.18f));
+			R->ClearRotation();
+			R->DrawLabelCentered(x, y - 102.0f - b, L"지금 여기", Col(0.70f, 0.22f, 0.16f), FONT_SMALL);
+		}
+		if (r == target)
+		{
+			float p = 0.6f + 0.4f * sinf(t * 4.0f);
+			R->DrawDiamond(x + 86.0f, y - 30.0f, 18.0f * p + 6.0f, 18.0f * p + 6.0f, Col(0.95f, 0.70f, 0.20f));
+		}
+	}
+
+	// 아래 — 목표와 리노의 상태
+	const wchar_t* obj = World::MainObjective();
+	if (obj) R->DrawLabelCentered(W * 0.5f, H * 0.5f + 182.0f, obj, INK, FONT_SMALL);
+	wchar_t buf[160];
+	int mins = (int)(ws.playTime / 60.0f);
+	swprintf_s(buf, 160, L"레벨 %d   ·   열매 %d  등심 %d  미식핵 %d   ·   여정 %d분",
+		ws.prog.level, ws.prog.bag[0], ws.prog.bag[1], ws.prog.bag[2], mins);
+	R->DrawLabelCentered(W * 0.5f, H * 0.5f + 214.0f, buf, INK_DIM, FONT_SMALL);
+	R->DrawLabelCentered(W * 0.5f, H * 0.5f + 246.0f, L"M / ESC  닫기", INK_DIM, FONT_SMALL);
 }
 
 // =============================================================================

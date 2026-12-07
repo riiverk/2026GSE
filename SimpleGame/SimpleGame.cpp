@@ -5,10 +5,12 @@
 	Base template (c) 2022 Lee Taek Hee.
 
 	This file owns the window, the input plumbing, the frame loop and the scene
-	flow (title -> prologue -> act 1 village -> act 2 hunting ground -> act 3
-	northern forest -> ending -> credits -> title). All world state lives in the
-	active scene; this file only decides which scene is active and fades
-	between them.
+	flow. The world is open: the village, the chestnut forest and the northern
+	forest are regions joined by roads, and the player walks between them in
+	any order (gated by the association licence, body strength and the clue).
+	Each region keeps its own world in memory; World.h holds what must survive
+	travel and saving. This file decides which region is active, fades between
+	them, autosaves on arrival, and runs title / cards / map / pause / ending.
 */
 
 #include "stdafx.h"
@@ -26,6 +28,7 @@
 #include "Level1.h"
 #include "Story.h"
 #include "Finale.h"
+#include "World.h"
 #include "Platform.h"
 #include "Profiler.h"
 
@@ -47,9 +50,9 @@ enum Scene
 {
 	SCENE_TITLE = 0,
 	SCENE_CARDS,       // 프롤로그·막 사이 장면 카드
-	SCENE_TUTORIAL,    // 1막 — 고향 마을 (Game)
-	SCENE_LEVEL1,      // 2막 — 밤나무 사냥터
-	SCENE_FINALE,      // 3막 — 북부 숲
+	SCENE_TUTORIAL,    // 지역: 고향 마을 (Game) — 1막 튜토리얼이 여기서
+	SCENE_LEVEL1,      // 지역: 밤나무 숲 (Level1) — 청크 스트리밍
+	SCENE_FINALE,      // 지역: 북부 숲 (Finale) — 3막의 선택
 	SCENE_ENDING       // 엔딩 + 크레딧
 };
 
@@ -64,6 +67,7 @@ static double    g_NextTickMs = 0.0;
 static Scene     g_Scene = SCENE_TITLE;
 static bool      g_ShowFps = false;  // F3 로 켜고 끈다
 static bool      g_Paused = false;
+static bool      g_MapOpen = false;  // M — 지도
 
 // ---- 장면 전환 ----------------------------------------------------------------
 // 페이드 아웃 -> (화면이 까만 동안) 다음 씬 초기화 -> 페이드 인.
@@ -71,43 +75,151 @@ static bool      g_Paused = false;
 static const float FADE_TIME = 0.55f;
 
 static Scene g_NextScene = SCENE_TITLE;
-static int   g_NextArg = 0;            // 카드 묶음 번호, 엔딩 종류
+static int   g_NextArg = 0;            // 카드 묶음 번호, 엔딩 종류, 지역 진입로(World::Entry)
 static Scene g_AfterCards = SCENE_TUTORIAL;
+static int   g_AfterArg = 0;
 static float g_Fade = 1.0f;            // 0 투명 .. 1 까맣다. 처음엔 타이틀이 떠오른다
 static int   g_FadeDir = -1;           // 1 어두워지는 중, -1 밝아지는 중, 0 정지
 
-static void Go(Scene next, int arg = 0, Scene afterCards = SCENE_TUTORIAL)
+// 까만 화면 뒤에서 할 무거운 준비 (새 게임·불러오기 때 세 지역을 새로 짠다)
+enum Setup { SETUP_NONE = 0, SETUP_NEW, SETUP_ACT2, SETUP_ACT3, SETUP_LOADED };
+static int g_PendingSetup = SETUP_NONE;
+
+static void Go(Scene next, int arg = 0, Scene afterCards = SCENE_TUTORIAL, int afterArg = 0)
 {
 	if (g_FadeDir == 1) return;        // 이미 넘어가는 중
 	g_NextScene = next;
 	g_NextArg = arg;
 	g_AfterCards = afterCards;
+	g_AfterArg = afterArg;
 	g_FadeDir = 1;
 }
 
-// 씬에 들어설 때 그 씬을 처음부터 시작한다
-static void EnterScene(Scene s, int arg)
+static Scene RegionScene(int region)
 {
-	g_Paused = false;
-	switch (s)
-	{
-	case SCENE_TITLE:    Story::TitleOpen(); break;
-	case SCENE_CARDS:    Story::CardsOpen(arg); break;
-	case SCENE_TUTORIAL: Game::Reset(); break;
-	case SCENE_LEVEL1:   Level1::Reset(0); break;
-	case SCENE_FINALE:   Finale::Reset(); break;
-	case SCENE_ENDING:   Ending::Start(arg); break;
-	}
-	g_Scene = s;
-	std::cout << "Scene: " << SCENE_NAMES[s] << "\n";
-	char buf[48];
-	snprintf(buf, sizeof(buf), "\"to\":\"%s\"", SCENE_NAMES[s]);
-	Profiler::Event("scene.switch", buf);
+	if (region == World::RG_FOREST) return SCENE_LEVEL1;
+	if (region == World::RG_NORTH) return SCENE_FINALE;
+	return SCENE_TUTORIAL;
+}
+
+static int SceneRegion(Scene s)
+{
+	if (s == SCENE_LEVEL1) return World::RG_FOREST;
+	if (s == SCENE_FINALE) return World::RG_NORTH;
+	return World::RG_VILLAGE;
 }
 
 static bool IsPlayScene()
 {
 	return g_Scene == SCENE_TUTORIAL || g_Scene == SCENE_LEVEL1 || g_Scene == SCENE_FINALE;
+}
+
+// 지금 지역의 상태(위치·성장치)를 World 에 적는다
+static void SyncCurrentRegion()
+{
+	if (g_Scene == SCENE_TUTORIAL) Game::SyncToWorld();
+	else if (g_Scene == SCENE_LEVEL1) Level1::SyncToWorld();
+	else if (g_Scene == SCENE_FINALE) Finale::SyncToWorld();
+}
+
+// 새 게임·장 선택·불러오기 — 세 지역을 World 에 맞춰 처음부터 짠다
+static void RunSetup(int setup)
+{
+	if (setup == SETUP_NONE) return;
+	World::State& w = World::S();
+	if (setup != SETUP_LOADED) World::NewGame();
+	if (setup == SETUP_ACT2 || setup == SETUP_ACT3)
+	{
+		w.licensed = true;
+		w.seenCard[World::RG_VILLAGE] = true;
+		w.seenCard[World::RG_FOREST] = true;
+	}
+	if (setup == SETUP_ACT3)
+	{
+		// 3막 바로 가기 — 우두머리를 잡고 쪽지를 얻은, 고개를 넘을 만한 몸
+		w.rivalMet = w.bossCaught = w.noteFound = true;
+		w.seenCard[World::RG_NORTH] = true;
+		w.prog.level = 5;
+		w.prog.str = 3; w.prog.agi = 2; w.prog.vit = 3;
+		w.prog.bag[World::IT_BERRY] = 6; w.prog.bag[World::IT_MEAT] = 4; w.prog.bag[World::IT_CORE] = 3;
+	}
+	if (setup == SETUP_NEW) w.seenCard[World::RG_VILLAGE] = true;
+
+	Game::Reset();
+	Level1::Reset(0);
+	Finale::Reset();
+}
+
+// 지역에 들어섰다 — 이름 띠, 자동 저장
+static void ArriveRegion(int region, int entry)
+{
+	World::S().region = region;
+	switch (region)
+	{
+	case World::RG_FOREST: Level1::Enter(entry); break;
+	case World::RG_NORTH:  Finale::Enter(entry); break;
+	default:               Game::Enter(entry); break;
+	}
+	static const wchar_t* const SUB[World::RG_COUNT] =
+	{
+		L"어머니의 부엌이 있는 곳",
+		L"알밤멧돼지와 토마토마의 숲",
+		L"눈과 꿀 냄새. 가장 오래된 맛이 남은 곳"
+	};
+	Story::ShowBanner(World::RegionName(region), SUB[region]);
+	// 허가증을 받은 뒤의 지역 이동마다 자동 저장. 1막 튜토리얼 중에는 저장하지 않는다
+	if (World::S().licensed)
+	{
+		SyncCurrentRegion();
+		World::Save();
+	}
+}
+
+// 다른 지역으로 간다. 처음 가는 지역이면 그 막의 장면 카드를 먼저 본다
+static void Travel(int region, int entry)
+{
+	if (g_FadeDir == 1) return;
+	SyncCurrentRegion();
+	int seq = (region == World::RG_FOREST) ? Story::SEQ_ACT2
+		: (region == World::RG_NORTH ? Story::SEQ_ACT3 : -1);
+	// 3막 카드는 쪽지 이야기라, 쪽지 없이 고개를 먼저 넘었으면 아껴 둔다
+	bool card = seq >= 0 && !World::S().seenCard[region] &&
+		(region != World::RG_NORTH || World::S().noteFound);
+	if (card)
+	{
+		World::S().seenCard[region] = true;
+		Go(SCENE_CARDS, seq, RegionScene(region), entry);
+	}
+	else
+	{
+		Go(RegionScene(region), entry);
+	}
+	char buf[48];
+	snprintf(buf, sizeof(buf), "\"to\":%d,\"entry\":%d", region, entry);
+	Profiler::Event("world.travel", buf);
+}
+
+static void EnterScene(Scene s, int arg)
+{
+	g_Paused = false;
+	g_MapOpen = false;
+	RunSetup(g_PendingSetup);
+	g_PendingSetup = SETUP_NONE;
+
+	g_Scene = s;
+	switch (s)
+	{
+	case SCENE_TITLE:    Story::TitleOpen(); break;
+	case SCENE_CARDS:    Story::CardsOpen(arg); break;
+	case SCENE_TUTORIAL:
+	case SCENE_LEVEL1:
+	case SCENE_FINALE:   ArriveRegion(SceneRegion(s), arg); break;
+	case SCENE_ENDING:   Ending::Start(arg); break;
+	}
+	std::cout << "Scene: " << SCENE_NAMES[s] << "\n";
+	char buf[48];
+	snprintf(buf, sizeof(buf), "\"to\":\"%s\"", SCENE_NAMES[s]);
+	Profiler::Event("scene.switch", buf);
 }
 
 // ---- 화면 FPS ----------------------------------------------------------------
@@ -162,6 +274,8 @@ static void RenderScene(void)
 		}
 		}
 
+		if (IsPlayScene() && !g_MapOpen) Story::DrawBanner();
+		if (g_MapOpen) Story::DrawWorldMap(SceneRegion(g_Scene), (float)(Profiler::NowMs() / 1000.0));
 		if (g_Paused) Story::PauseRender();
 		DrawFpsOverlay();
 		Story::DrawFade(g_Fade);
@@ -210,7 +324,8 @@ static void Tick()
 		if (g_Fade <= 0.0f) { g_Fade = 0.0f; g_FadeDir = 0; }
 	}
 
-	if (g_Paused) return;
+	if (g_Paused || g_MapOpen) return;
+	Story::UpdateBanner(dt);
 
 	// ---- 씬 갱신과 다음 장면으로 넘어갈 조건 ----
 	switch (g_Scene)
@@ -221,26 +336,34 @@ static void Tick()
 
 	case SCENE_CARDS:
 		Story::CardsUpdate(dt);
-		if (Story::CardsDone()) Go(g_AfterCards);
+		if (Story::CardsDone()) Go(g_AfterCards, g_AfterArg);
 		break;
 
 	case SCENE_TUTORIAL:
 	{
 		PROFILE_SCOPE("tutorial.update");
 		Game::Update(dt);
-		if (Game::ActComplete()) Go(SCENE_CARDS, Story::SEQ_ACT2, SCENE_LEVEL1);
+		int t = Game::TakeTravel();
+		if (t >= 0) Travel(t, World::EN_FROM_VILLAGE);
 		break;
 	}
 
 	case SCENE_LEVEL1:
+	{
 		Level1::Update(dt);
-		if (Level1::IsComplete()) Go(SCENE_CARDS, Story::SEQ_ACT3, SCENE_FINALE);
+		int t = Level1::TakeTravel();
+		if (t >= 0) Travel(t, World::EN_FROM_FOREST);
 		break;
+	}
 
 	case SCENE_FINALE:
+	{
 		Finale::Update(dt);
+		int t = Finale::TakeTravel();
+		if (t >= 0) Travel(t, World::EN_FROM_NORTH);
 		if (Finale::Result() != Finale::OUT_NONE) Go(SCENE_ENDING, Finale::Result());
 		break;
+	}
 
 	case SCENE_ENDING:
 		Ending::Update(dt);
@@ -286,10 +409,23 @@ static void PressKey(int key)
 		return;
 	}
 
+	if (g_MapOpen)
+	{
+		if (key == 27 || key == 'm' || key == 'M') g_MapOpen = false;
+		return;
+	}
+
 	if (key == 27 && IsPlayScene())
 	{
 		g_Paused = true;
 		Story::PauseOpen();
+		return;
+	}
+
+	if ((key == 'm' || key == 'M') && IsPlayScene())
+	{
+		SyncCurrentRegion();   // 지도에 보일 레벨·가방을 최신으로
+		g_MapOpen = true;
 		return;
 	}
 
@@ -298,10 +434,34 @@ static void PressKey(int key)
 	case SCENE_TITLE:
 	{
 		int a = Story::TitleKey(key);
-		if (a == Story::TA_NEW)       Go(SCENE_CARDS, Story::SEQ_PROLOGUE, SCENE_TUTORIAL);
-		else if (a == Story::TA_ACT1) Go(SCENE_TUTORIAL);
-		else if (a == Story::TA_ACT2) Go(SCENE_CARDS, Story::SEQ_ACT2, SCENE_LEVEL1);
-		else if (a == Story::TA_ACT3) Go(SCENE_CARDS, Story::SEQ_ACT3, SCENE_FINALE);
+		if (a == Story::TA_NEW)
+		{
+			g_PendingSetup = SETUP_NEW;
+			Go(SCENE_CARDS, Story::SEQ_PROLOGUE, SCENE_TUTORIAL, World::EN_START);
+		}
+		else if (a == Story::TA_CONTINUE)
+		{
+			if (World::Load())
+			{
+				g_PendingSetup = SETUP_LOADED;
+				Go(RegionScene(World::S().region), World::EN_LOAD);
+			}
+		}
+		else if (a == Story::TA_ACT1)
+		{
+			g_PendingSetup = SETUP_NEW;
+			Go(SCENE_TUTORIAL, World::EN_START);
+		}
+		else if (a == Story::TA_ACT2)
+		{
+			g_PendingSetup = SETUP_ACT2;
+			Go(SCENE_CARDS, Story::SEQ_ACT2, SCENE_LEVEL1, World::EN_FROM_VILLAGE);
+		}
+		else if (a == Story::TA_ACT3)
+		{
+			g_PendingSetup = SETUP_ACT3;
+			Go(SCENE_CARDS, Story::SEQ_ACT3, SCENE_FINALE, World::EN_FROM_FOREST);
+		}
 		else if (a == Story::TA_QUIT) glutLeaveMainLoop();
 		break;
 	}
@@ -361,9 +521,9 @@ static void SpecialKeyInput(int key, int x, int y)
 		Game::SpecialKey(key - GLUT_KEY_F1 + 1);
 		return;
 	}
-	if (key == GLUT_KEY_F1) { Go(SCENE_TUTORIAL); return; }
-	if (key == GLUT_KEY_F2) { Go(SCENE_LEVEL1); return; }
-	if (key == GLUT_KEY_F4) { Go(SCENE_FINALE); return; }
+	if (key == GLUT_KEY_F1) { g_PendingSetup = SETUP_NEW;  Go(SCENE_TUTORIAL, World::EN_START); return; }
+	if (key == GLUT_KEY_F2) { g_PendingSetup = SETUP_ACT2; Go(SCENE_LEVEL1, World::EN_FROM_VILLAGE); return; }
+	if (key == GLUT_KEY_F4) { g_PendingSetup = SETUP_ACT3; Go(SCENE_FINALE, World::EN_FROM_FOREST); return; }
 
 	PressKey(KEY_SPECIAL + key);
 }
@@ -460,6 +620,8 @@ int main(int argc, char** argv)
 	Level1::Init(g_Renderer, WIN_W, WIN_H);
 	Story::Init(g_Renderer, WIN_W, WIN_H);
 	Finale::Init(g_Renderer, WIN_W, WIN_H);
+	World::NewGame();
+	Finale::Reset();
 	EnterScene(SCENE_TITLE, 0);
 
 	{

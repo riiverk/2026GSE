@@ -16,6 +16,7 @@
 #include "JsonWriter.h"
 #include "SpriteAtlas.h"
 #include "Cast.h"
+#include "World.h"
 
 // =============================================================================
 // 레벨 1 — 사냥터
@@ -29,8 +30,8 @@ namespace Level1 {
 // 상수
 // -----------------------------------------------------------------------------
 
-static const int   MAP_W = 72;
-static const int   MAP_H = 72;
+static const int   MAP_W = 192;   // 열린 숲. 16x16 청크 12x12 개 (청크 스트리밍)
+static const int   MAP_H = 192;
 
 static const float TILE_W = 72.0f;
 static const float TILE_H = 36.0f;
@@ -257,8 +258,25 @@ private:
 	void Bake(const RenderContext& rc);
 
 	TerrainLayer m_Terrain;
-	StaticBatch  m_Decor;
 	bool         m_Baked;
+};
+
+// 청크 하나의 바닥 장식(잡초·자갈). 청크가 올라올 때 생기고, 처음 그려질 때
+// 정적 배치(GPU 버퍼)로 한 번 굽는다. 청크가 내려가면 버퍼째 사라진다
+class ChunkDecorActor : public Actor
+{
+public:
+	ChunkDecorActor(int cx, int cy);
+
+protected:
+	virtual void OnRender(const RenderContext& rc, float sx, float sy);
+
+private:
+	void Bake(const RenderContext& rc);
+
+	int         m_CX, m_CY;
+	StaticBatch m_Decor;
+	bool        m_Baked;
 };
 
 class PropActor : public Actor
@@ -313,6 +331,7 @@ public:
 	bool  boss;
 	float sizeMul;
 	int   maxHp;
+	int   home;        // 태어난 청크 (그 청크가 내려가면 같이 내려간다). -1 = 상주
 
 protected:
 	virtual void OnUpdate(float dt);
@@ -455,13 +474,16 @@ protected:
 	virtual void OnRender(const RenderContext& rc, float sx, float sy);
 };
 
-// 2막의 출구 — 우두머리를 잡고 재료를 다 모으면 나타나는 북쪽 길 표지
-class ExitActor : public Actor
+// 숲의 출입구 — 마을로 가는 길(서쪽), 북부 숲으로 넘어가는 고개(북쪽).
+// 밟으면 그쪽 지역으로 간다. 고개는 몸이 단련돼야(레벨) 넘는다
+class PortalActor : public Actor
 {
 public:
-	ExitActor(float x, float y);
+	PortalActor(float x, float y, int dest, float pushX, float pushY);
 
 	float t;
+	int   dest;            // World::Region
+	float pushX, pushY;    // 막혔을 때 되돌려 보내는 방향
 
 protected:
 	virtual void OnUpdate(float dt);
@@ -485,23 +507,20 @@ protected:
 // 형제 순서가 곧 갱신 순서다. 플레이어가 먼저 움직이고 공격 판정을 낸 뒤
 // 몬스터가 반응해야 이전 동작과 같다.
 //
-// 프롭은 수가 가장 많고(천 개 이상) 움직이지 않으므로 PROP_CELL 타일 단위
-// 셀로 묶는다. 셀의 서브트리 경계는 한 번 계산하면 바뀌지 않고, 화면 밖
-// 셀은 안의 프롭을 하나도 보지 않고 버려진다. 모닥불 회복 같은 주변 탐색도
-// 주변 셀만 뒤진다.
+// 프롭은 수가 가장 많고 움직이지 않으므로 16x16 타일 청크 그룹으로 묶는다
+// (아래 "청크 스트리밍"). 청크 그룹의 서브트리 경계는 한 번 계산하면 바뀌지
+// 않고, 화면 밖 청크는 안의 프롭을 하나도 보지 않고 버려진다. 플레이어에게서
+// 먼 청크는 아예 씬 그래프에서 내린다.
 //
-// 몬스터·드롭은 움직이므로 셀에 넣으면 경계를 넘을 때마다 부모를 옮겨야
-// 한다. 수가 적어 지금은 평평한 그룹으로 두고, 개체 단위 경계로만 컬링한다.
+// 몬스터·드롭은 움직이므로 청크에 넣으면 경계를 넘을 때마다 부모를 옮겨야
+// 한다. 평평한 그룹에 두고, 몬스터는 태어난 청크 번호(home)만 기억해 그
+// 청크가 내려갈 때 같이 내려간다.
 // -----------------------------------------------------------------------------
 
-static const int PROP_CELL = 8;
-static const int CELLS_X = (MAP_W + PROP_CELL - 1) / PROP_CELL;
-static const int CELLS_Y = (MAP_H + PROP_CELL - 1) / PROP_CELL;
 
 static SceneGraph   g_Scene;
 static PlayerActor* g_Player   = 0;
 static Actor*       g_PropGroup = 0;
-static Actor*       g_PropCell[CELLS_Y][CELLS_X];
 static Actor*       g_MonGroup  = 0;
 static Actor*       g_DropGroup = 0;
 static Actor*       g_FxGroup   = 0;
@@ -509,20 +528,11 @@ static Actor*       g_TextGroup = 0;
 static Actor*       g_StoryGroup = 0;   // 라이벌, 출구
 
 // ---- 2막 진행 ----------------------------------------------------------------
-// 재료(열매·등심)를 모으고, 숲 가장 깊은 방의 우두머리를 잡으면 출구가 열린다.
-// 두 목표는 순서가 없다. 우두머리를 먼저 잡아도 된다
-static const int GOAL_BERRY = 4;
-static const int GOAL_MEAT  = 3;
+// 진행 플래그(우두머리, 쪽지)는 World 에 있다 — 숲을 나갔다 와도, 껐다 켜도 남는다
 static const int BOSS_HP    = 260;
 static const int BOSS_HIT   = 14;
 static const float BOSS_SIZE = 1.75f;
 
-static bool  g_Gathered;
-static bool  g_BossCaught;
-static bool  g_ExitOpen;
-static bool  g_Complete;
-static float g_BossHomeX, g_BossHomeY;
-static float g_ExitX, g_ExitY;
 
 struct LineL1
 {
@@ -534,7 +544,7 @@ static std::vector<LineL1> g_Lines;
 static size_t g_LineIdx;
 static int    g_AfterDialog;   // 대사가 끝나면 할 일 (AfterDialog 열거)
 
-enum AfterDialog { AD_NONE = 0, AD_RIVAL_LEAVE, AD_OPEN_EXIT };
+enum AfterDialog { AD_NONE = 0, AD_RIVAL_LEAVE };
 
 static void Say(const wchar_t* who, const wchar_t* l1, const wchar_t* l2 = 0)
 {
@@ -713,119 +723,134 @@ static void AddText(float x, float y, const wchar_t* s, const Col& c)
 	g_TextGroup->AddChild(new FloatTextActor(x, y, s, c));
 }
 
-static int CellIndex(float w, int count)
-{
-	int c = (int)floorf(w) / PROP_CELL;
-	if (c < 0) c = 0;
-	if (c >= count) c = count - 1;
-	return c;
-}
-
-// 월드 좌표로 받아 해당 셀 아래에 셀 기준 로컬 좌표로 붙인다
-static void AddProp(int type, float wx, float wy, float phase, float scale)
-{
-	Actor* cell = g_PropCell[CellIndex(wy, CELLS_Y)][CellIndex(wx, CELLS_X)];
-	float tint = Hash((int)(wx * 7.0f), (int)(wy * 13.0f));
-	cell->AddChild(new PropActor(type, wx - cell->GetX(), wy - cell->GetY(),
-		phase, scale, tint));
-}
-
-
 // =============================================================================
-// 맵 생성
+// 맵 생성 — 열린 숲
+//
+// 방-복도 던전 대신 하나로 이어진 숲이다. 노이즈로 빽빽한 숲(통행 불가)과
+// 연못을 흩고, 장소(마을 길, 야영지, 우두머리의 빈터, 북부 고개)를 비운 뒤
+// 오솔길로 잇는다. 씨앗이 고정이라 다시 들어와도, 세이브를 불러도 같은 숲이다.
+//
+// 화면 기준 방향 (sx = x - y, sy = x + y):
+//   왼쪽  = 마을로 가는 길       위 = 북부 숲 고개
+//   가운데 = 야영지               오른쪽 = 우두머리의 빈터
 // =============================================================================
 
-struct Room
-{
-	int x, y, w, h;
+static const unsigned int FOREST_SEED = 20261207u;
+
+static const float GATE_W_X = 9.0f,   GATE_W_Y = 150.0f;   // 마을로 (서쪽 끝)
+static const float ARRIVE_W_X = 14.0f, ARRIVE_W_Y = 145.0f;
+static const float GATE_N_X = 30.0f,  GATE_N_Y = 22.0f;    // 북부 숲 고개
+static const float ARRIVE_N_X = 35.0f, ARRIVE_N_Y = 27.5f;
+static const float CAMP_X = 92.0f,    CAMP_Y = 98.0f;      // 숲 한가운데 야영지
+static const float BOSS_X = 160.0f,   BOSS_Y = 44.0f;      // 우두머리의 빈터
+static const float BOSS_ARENA_R = 9.5f;
+
+static const float FIRES[][2] = {
+	{ 92.5f, 98.5f }, { 50.5f, 128.5f }, { 130.5f, 70.5f }, { 120.5f, 140.5f }
 };
+static const int FIRE_COUNT = 4;
 
-static std::vector<Room> g_Rooms;
+static float g_SpawnX = ARRIVE_W_X, g_SpawnY = ARRIVE_W_Y;   // 쓰러지면 돌아오는 곳
 
-static void CarveRect(int x0, int y0, int x1, int y1, unsigned char tile)
+static float ValueNoise(float x, float y)
 {
-	if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
-	if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
-	for (int y = y0; y <= y1; ++y)
+	float ix = floorf(x), iy = floorf(y);
+	float fx = x - ix, fy = y - iy;
+	fx = fx * fx * (3.0f - 2.0f * fx);
+	fy = fy * fy * (3.0f - 2.0f * fy);
+	int cx = (int)ix, cy = (int)iy;
+	float a = Hash(cx, cy), b = Hash(cx + 1, cy);
+	float c = Hash(cx, cy + 1), d = Hash(cx + 1, cy + 1);
+	float lo = a + (b - a) * fx;
+	float hi = c + (d - c) * fx;
+	return lo + (hi - lo) * fy;
+}
+
+static float ForestField(float x, float y)
+{
+	return 0.58f * ValueNoise(x / 13.0f + 3.1f, y / 13.0f + 7.7f)
+		+ 0.30f * ValueNoise(x / 6.0f + 11.3f, y / 6.0f + 1.9f)
+		+ 0.12f * ValueNoise(x / 2.7f + 5.5f, y / 2.7f + 9.1f);
+}
+
+static void ClearDisc(float cx, float cy, float r, unsigned char tile)
+{
+	for (int y = (int)(cy - r - 1); y <= (int)(cy + r + 1); ++y)
 	{
-		for (int x = x0; x <= x1; ++x)
+		for (int x = (int)(cx - r - 1); x <= (int)(cx + r + 1); ++x)
 		{
-			if (x < 1 || y < 1 || x >= MAP_W - 1 || y >= MAP_H - 1) continue;
-			g_Tile[y][x] = tile;
+			if (x < 3 || y < 3 || x >= MAP_W - 3 || y >= MAP_H - 3) continue;
+			float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+			if (dx * dx + dy * dy <= r * r) g_Tile[y][x] = tile;
 		}
 	}
 }
 
-static Room CarveRoom(int ax, int ay, int aw, int ah)
+// 두 점을 구불구불한 오솔길로 잇는다. 숲과 물을 뚫는다 (여울·벌목한 길)
+static void CarveTrail(float ax, float ay, float bx, float by, float seed)
 {
-	int margin = 2;
-	int w = RandInt(7, aw - margin * 2);
-	int h = RandInt(7, ah - margin * 2);
-	if (w < 5) w = 5;
-	if (h < 5) h = 5;
-
-	int x = ax + margin + RandInt(0, (aw - margin * 2) - w);
-	int y = ay + margin + RandInt(0, (ah - margin * 2) - h);
-
-	Room r;
-	r.x = x; r.y = y; r.w = w; r.h = h;
-	CarveRect(x, y, x + w - 1, y + h - 1, T_GRASS);
-	g_Rooms.push_back(r);
-	return r;
-}
-
-static void CarveCorridor(int x0, int y0, int x1, int y1)
-{
-	// L 자 통로. 폭 2 로 뚫어야 대각선 이동에 걸리지 않는다.
-	if (RandInt(0, 1) == 0)
+	float L = sqrtf((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+	if (L < 0.01f) return;
+	float px = -(by - ay) / L, py = (bx - ax) / L;
+	int n = (int)(L * 2.0f);
+	for (int i = 0; i <= n; ++i)
 	{
-		CarveRect(x0, y0, x1, y0 + 1, T_TRAIL);
-		CarveRect(x1, y0, x1 + 1, y1, T_TRAIL);
-	}
-	else
-	{
-		CarveRect(x0, y0, x0 + 1, y1, T_TRAIL);
-		CarveRect(x0, y1, x1, y1 + 1, T_TRAIL);
+		float u = (float)i / (float)n;
+		float w = sinf(u * PI_F * 3.0f + seed) * 4.0f * sinf(u * PI_F);
+		ClearDisc(ax + (bx - ax) * u + px * w, ay + (by - ay) * u + py * w, 1.35f, T_TRAIL);
 	}
 }
 
-// BSP. 부모가 두 자식의 대표 방을 반드시 이어 주므로 구조적으로 연결이 보장된다.
-static Room SplitArea(int ax, int ay, int aw, int ah, int depth)
+static void GenerateForest()
 {
-	if (depth <= 0 || (aw < 20 && ah < 20))
+	for (int y = 0; y < MAP_H; ++y)
 	{
-		return CarveRoom(ax, ay, aw, ah);
+		for (int x = 0; x < MAP_W; ++x)
+		{
+			float f = ForestField((float)x, (float)y);
+			unsigned char t = T_GRASS;
+			if (f > 0.585f) t = T_THICK;
+			else if (f < 0.29f) t = T_WATER;
+			if (x < 3 || y < 3 || x >= MAP_W - 3 || y >= MAP_H - 3) t = T_THICK;
+			g_Tile[y][x] = t;
+		}
 	}
 
-	bool horizontal = (aw >= ah);
-	if (aw < 20) horizontal = false;
-	if (ah < 20) horizontal = true;
+	// 장소
+	ClearDisc(CAMP_X, CAMP_Y, 7.0f, T_GRASS);
+	ClearDisc(BOSS_X, BOSS_Y, BOSS_ARENA_R, T_GRASS);
+	ClearDisc(GATE_W_X + 2.0f, GATE_W_Y - 2.0f, 5.0f, T_GRASS);
+	ClearDisc(GATE_N_X + 2.0f, GATE_N_Y + 2.0f, 5.0f, T_GRASS);
+	ClearDisc(50.0f, 128.0f, 4.0f, T_GRASS);
+	ClearDisc(130.0f, 70.0f, 4.0f, T_GRASS);
+	ClearDisc(120.0f, 140.0f, 5.0f, T_GRASS);
+	ClearDisc(60.0f, 60.0f, 4.0f, T_GRASS);
 
-	Room a, b;
-	if (horizontal)
-	{
-		int cut = aw / 2 + RandInt(-aw / 8, aw / 8);
-		if (cut < 10) cut = 10;
-		if (cut > aw - 10) cut = aw - 10;
-		a = SplitArea(ax, ay, cut, ah, depth - 1);
-		b = SplitArea(ax + cut, ay, aw - cut, ah, depth - 1);
-	}
-	else
-	{
-		int cut = ah / 2 + RandInt(-ah / 8, ah / 8);
-		if (cut < 10) cut = 10;
-		if (cut > ah - 10) cut = ah - 10;
-		a = SplitArea(ax, ay, aw, cut, depth - 1);
-		b = SplitArea(ax, ay + cut, aw, ah - cut, depth - 1);
-	}
+	// 오솔길 — 마을 길 → 야영지 → 우두머리, 야영지 → 북부 고개, 야영지 → 남쪽 빈터
+	CarveTrail(GATE_W_X, GATE_W_Y, 50.0f, 128.0f, 0.3f);
+	CarveTrail(50.0f, 128.0f, CAMP_X, CAMP_Y, 1.1f);
+	CarveTrail(CAMP_X, CAMP_Y, 130.0f, 70.0f, 2.0f);
+	CarveTrail(130.0f, 70.0f, BOSS_X, BOSS_Y, 0.7f);
+	CarveTrail(CAMP_X, CAMP_Y, 60.0f, 60.0f, 2.6f);
+	CarveTrail(60.0f, 60.0f, GATE_N_X, GATE_N_Y, 1.7f);
+	CarveTrail(CAMP_X, CAMP_Y, 120.0f, 140.0f, 0.9f);
 
-	CarveCorridor(a.x + a.w / 2, a.y + a.h / 2, b.x + b.w / 2, b.y + b.h / 2);
-	return (RandInt(0, 1) == 0) ? a : b;
+	for (int i = 0; i < FIRE_COUNT; ++i)
+		g_Tile[(int)FIRES[i][1]][(int)FIRES[i][0]] = T_EMBER;
 }
 
-// 생성 후 검증. 시작점에서 닿지 않는 바닥이 있으면 숲으로 되돌려 버린다.
-// BSP 구조상 나올 일이 거의 없지만, "접근 불가한 영역이 없을 것"은 검증으로
-// 보장해야지 설계로 믿을 일이 아니다.
+static void RebuildSolid()
+{
+	for (int y = 0; y < MAP_H; ++y)
+	{
+		for (int x = 0; x < MAP_W; ++x)
+		{
+			unsigned char t = g_Tile[y][x];
+			g_Solid[y][x] = (t == T_THICK || t == T_WATER);
+		}
+	}
+}
+
 static int FloodFillAndSeal(int startX, int startY)
 {
 	static bool seen[MAP_H][MAP_W];
@@ -860,6 +885,7 @@ static int FloodFillAndSeal(int startX, int startY)
 		}
 	}
 
+	// 닿지 못하는 빈 땅은 숲으로 메운다. 몬스터가 갇혀 태어나지 않게
 	int sealed = 0;
 	for (int y = 0; y < MAP_H; ++y)
 	{
@@ -878,57 +904,74 @@ static int FloodFillAndSeal(int startX, int startY)
 	return reached;
 }
 
-static void PlaceWaterAndFires()
+// =============================================================================
+// 청크 스트리밍
+//
+// 192x192 숲을 16x16 타일 청크 144개로 나눈다. 플레이어가 있는 청크에서
+// 체비셰프 거리 LOAD_R 안의 청크만 씬 그래프에 올라와 있다 (5x5 = 25개).
+//
+//   올릴 때  소품(나무·덤불·바위·모닥불) Actor 를 타일 데이터에서 만들고,
+//            바닥 장식(잡초·자갈) 정적 배치를 청크 단위로 굽고 (GPU 버퍼),
+//            몬스터를 청크 씨앗으로 놓는다
+//   내릴 때  셋 다 버린다 (VBO 도 해제). 살아남은 몬스터 수만 기억한다
+//
+// 내리는 거리(KEEP_R)를 올리는 거리보다 하나 크게 둬서, 경계에서 서성여도
+// 같은 청크를 매 프레임 올렸다 내렸다 하지 않는다. 지형 타일(바이트 3.6만)과
+// 충돌 데이터는 작아서 전부 상주한다 — 스트리밍하는 것은 Actor 와 GPU 버퍼다.
+// =============================================================================
+
+static const int   CHUNK = 16;
+static const int   CHUNKS_X = MAP_W / CHUNK;
+static const int   CHUNKS_Y = MAP_H / CHUNK;
+static const int   LOAD_R = 2;
+static const int   KEEP_R = 3;
+static const float RESPAWN_T = 60.0f;   // 사냥한 청크가 다시 차는 시간 (내려가 있는 동안 센다)
+
+struct Chunk
 {
-	// 방 몇 개에 연못과 모닥불을 놓는다. 연못은 통행 불가라 방 전체를 덮지
-	// 않도록 크기를 제한한다.
-	for (size_t i = 0; i < g_Rooms.size(); ++i)
-	{
-		const Room& r = g_Rooms[i];
+	Actor* props;
+	Actor* decor;
+	bool   loaded;
+	int    monsFull;     // 처음 채우는 수 (청크 씨앗으로 정해짐)
+	int    monsLeft;     // 내릴 때 살아 있던 수
+	float  respawnAt;    // 이 시각이 지나면 다시 가득 찬다
+};
 
-		if (r.w >= 9 && r.h >= 9 && RandF() < 0.45f)
-		{
-			int pw = RandInt(3, r.w / 2);
-			int ph = RandInt(2, r.h / 2);
-			int px = r.x + 1 + RandInt(0, r.w - pw - 2);
-			int py = r.y + 1 + RandInt(0, r.h - ph - 2);
-			for (int y = py; y < py + ph; ++y)
-				for (int x = px; x < px + pw; ++x)
-					g_Tile[y][x] = T_WATER;
-		}
+static Chunk g_Chunk[CHUNKS_Y][CHUNKS_X];
+static int   g_StreamCX = -999, g_StreamCY = -999;
+static int   g_ChunksLoaded;
+static int   g_ChunkLoadsTotal;
+static Actor* g_LoadingCell = 0;   // AddProp 가 붙일 청크
+static Actor* g_DecorGroup = 0;
 
-		if (RandF() < 0.5f)
-		{
-			int fx = r.x + r.w / 2;
-			int fy = r.y + r.h / 2;
-			if (g_Tile[fy][fx] == T_GRASS)
-			{
-				g_Tile[fy][fx] = T_EMBER;
-				AddProp(PROP_FIRE, fx + 0.5f, fy + 0.5f, RandF() * 6.28f, 1.0f);
-			}
-		}
-	}
+static int ChunkIndex(int cx, int cy)
+{
+	return cy * CHUNKS_X + cx;
 }
 
-static void RebuildSolid()
+// 월드 좌표로 받아 지금 올리는 청크 아래에 청크 기준 로컬 좌표로 붙인다
+static void AddProp(int type, float wx, float wy, float phase, float scale)
 {
-	for (int y = 0; y < MAP_H; ++y)
-	{
-		for (int x = 0; x < MAP_W; ++x)
-		{
-			unsigned char t = g_Tile[y][x];
-			g_Solid[y][x] = (t == T_THICK || t == T_WATER);
-		}
-	}
+	Actor* cell = g_LoadingCell;
+	if (!cell) return;
+	float tint = Hash((int)(wx * 7.0f), (int)(wy * 13.0f));
+	cell->AddChild(new PropActor(type, wx - cell->GetX(), wy - cell->GetY(),
+		phase, scale, tint));
 }
 
-static void PlaceProps()
+static void PlaceProps(int x0, int y0)
 {
+	int x1 = x0 + CHUNK, y1 = y0 + CHUNK;
+	if (x0 < 1) x0 = 1;
+	if (y0 < 1) y0 = 1;
+	if (x1 > MAP_W - 1) x1 = MAP_W - 1;
+	if (y1 > MAP_H - 1) y1 = MAP_H - 1;
+
 	// 바닥과 맞닿은 숲 타일에만 나무를 세운다. 숲 내부까지 세우면 보이지도
 	// 않는 개체 수천 개를 정렬하게 된다.
-	for (int y = 1; y < MAP_H - 1; ++y)
+	for (int y = y0; y < y1; ++y)
 	{
-		for (int x = 1; x < MAP_W - 1; ++x)
+		for (int x = x0; x < x1; ++x)
 		{
 			if (g_Tile[y][x] != T_THICK) continue;
 
@@ -954,9 +997,9 @@ static void PlaceProps()
 	}
 
 	// 빈 땅 — 덤불과 돌멩이. 큰 나무만 있고 바닥이 비면 세트장처럼 보인다.
-	for (int y = 1; y < MAP_H - 1; ++y)
+	for (int y = y0; y < y1; ++y)
 	{
-		for (int x = 1; x < MAP_W - 1; ++x)
+		for (int x = x0; x < x1; ++x)
 		{
 			if (g_Tile[y][x] != T_GRASS) continue;
 			float r = Hash(x * 23, y * 31);
@@ -970,53 +1013,231 @@ static void PlaceProps()
 			AddProp(type, px, py, phase, scale);
 		}
 	}
-}
 
-static void SpawnMonsters()
-{
-	for (size_t i = 0; i < g_Rooms.size(); ++i)
+	// 모닥불 — 쉼터. 곁에 있으면 체력이 찬다
+	for (int i = 0; i < FIRE_COUNT; ++i)
 	{
-		const Room& r = g_Rooms[i];
-		int count = RandInt(2, 5);
-
-		for (int k = 0; k < count; ++k)
-		{
-			float mx = (float)(r.x + 1) + RandF() * (r.w - 2.0f);
-			float my = (float)(r.y + 1) + RandF() * (r.h - 2.0f);
-			if (IsSolid(mx, my)) continue;
-
-			int species = (RandF() < 0.62f) ? SP_TOMATOMA : SP_BOAR;
-			g_MonGroup->AddChild(new MonsterActor(species, mx, my));
-			g_MonSpawned[species]++;
-		}
+		int fx = (int)FIRES[i][0], fy = (int)FIRES[i][1];
+		if (fx < x0 || fy < y0 || fx >= x1 || fy >= y1) continue;
+		AddProp(PROP_FIRE, FIRES[i][0], FIRES[i][1], i * 1.7f, 1.0f);
 	}
 }
 
-void Reset(unsigned int seed)
+// 청크 씨앗 난수 — 같은 청크는 언제 올려도 같은 자리에 같은 무리가 산다
+static unsigned int ChunkRand(unsigned int* s)
+{
+	*s = *s * 1664525u + 1013904223u;
+	return *s >> 8;
+}
+
+static bool InSafeZone(float x, float y)
+{
+	float dx = x - ARRIVE_W_X, dy = y - ARRIVE_W_Y;
+	if (dx * dx + dy * dy < 100.0f) return true;          // 마을 길 어귀
+	dx = x - ARRIVE_N_X; dy = y - ARRIVE_N_Y;
+	if (dx * dx + dy * dy < 49.0f) return true;           // 북부 고개
+	dx = x - CAMP_X; dy = y - CAMP_Y;
+	if (dx * dx + dy * dy < 49.0f) return true;           // 야영지
+	dx = x - BOSS_X; dy = y - BOSS_Y;
+	if (dx * dx + dy * dy < BOSS_ARENA_R * BOSS_ARENA_R) return true;   // 우두머리는 혼자 지킨다
+	return false;
+}
+
+static int ChunkMonsterCap(int cx, int cy)
+{
+	unsigned int s = FOREST_SEED ^ (unsigned int)(ChunkIndex(cx, cy) * 2654435761u);
+	return 2 + (int)(ChunkRand(&s) % 3u);
+}
+
+static void SpawnChunkMonsters(int cx, int cy, int count)
+{
+	if (count <= 0) return;
+	unsigned int s = FOREST_SEED ^ (unsigned int)(ChunkIndex(cx, cy) * 40503u + 977u);
+	int placed = 0;
+	for (int tries = 0; tries < count * 6 && placed < count; ++tries)
+	{
+		float mx = cx * CHUNK + 1.0f + (ChunkRand(&s) % 1000u) / 1000.0f * (CHUNK - 2.0f);
+		float my = cy * CHUNK + 1.0f + (ChunkRand(&s) % 1000u) / 1000.0f * (CHUNK - 2.0f);
+		float roll = (ChunkRand(&s) % 1000u) / 1000.0f;
+		if (IsSolid(mx, my) || InSafeZone(mx, my)) continue;
+
+		// 마을 길에서 멀어질수록 알밤멧돼지가 많다 — 깊이가 곧 난이도
+		float dx = mx - ARRIVE_W_X, dy = my - ARRIVE_W_Y;
+		float depth = sqrtf(dx * dx + dy * dy);
+		float boarP = (depth - 30.0f) / 140.0f;
+		if (boarP < 0.12f) boarP = 0.12f;
+		if (boarP > 0.70f) boarP = 0.70f;
+		int species = (roll < boarP) ? SP_BOAR : SP_TOMATOMA;
+
+		MonsterActor* m = new MonsterActor(species, mx, my);
+		m->home = ChunkIndex(cx, cy);
+		g_MonGroup->AddChild(m);
+		g_MonSpawned[species]++;
+		++placed;
+	}
+}
+
+static bool BossAlive()
+{
+	const std::vector<Actor*>& mons = g_MonGroup->GetChildren();
+	for (size_t i = 0; i < mons.size(); ++i)
+	{
+		if (mons[i]->IsDestroyed()) continue;
+		if (static_cast<const MonsterActor*>(mons[i])->boss) return true;
+	}
+	return false;
+}
+
+static void SpawnBoss()
+{
+	MonsterActor* boss = new MonsterActor(SP_BOAR, BOSS_X, BOSS_Y);
+	boss->boss = true;
+	boss->home = -1;     // 청크와 같이 내려가지 않는다 (빈터에 묶여 있다)
+	boss->sizeMul = BOSS_SIZE;
+	boss->maxHp = BOSS_HP;
+	boss->hp = BOSS_HP;
+	g_MonGroup->AddChild(boss);
+}
+
+static void LoadChunk(int cx, int cy)
+{
+	Chunk& c = g_Chunk[cy][cx];
+	if (c.loaded) return;
+
+	c.props = g_Scene.CreateGroup(g_PropGroup);
+	c.props->SetPosition((float)(cx * CHUNK), (float)(cy * CHUNK));
+	g_LoadingCell = c.props;
+	PlaceProps(cx * CHUNK, cy * CHUNK);
+	g_LoadingCell = 0;
+
+	ChunkDecorActor* d = new ChunkDecorActor(cx, cy);
+	g_DecorGroup->AddChild(d);
+	c.decor = d;
+
+	int n = (g_Time >= c.respawnAt) ? c.monsFull : c.monsLeft;
+	SpawnChunkMonsters(cx, cy, n);
+
+	c.loaded = true;
+	++g_ChunksLoaded;
+	++g_ChunkLoadsTotal;
+	PROFILE_COUNT("level1.chunk_loads", 1);
+}
+
+static void UnloadChunk(int cx, int cy)
+{
+	Chunk& c = g_Chunk[cy][cx];
+	if (!c.loaded) return;
+
+	if (c.props) c.props->Destroy();
+	if (c.decor) c.decor->Destroy();
+	c.props = c.decor = 0;
+
+	int idx = ChunkIndex(cx, cy);
+	int alive = 0;
+	const std::vector<Actor*>& mons = g_MonGroup->GetChildren();
+	for (size_t i = 0; i < mons.size(); ++i)
+	{
+		if (mons[i]->IsDestroyed()) continue;
+		MonsterActor* m = static_cast<MonsterActor*>(mons[i]);
+		if (m->home != idx) continue;
+		++alive;
+		m->Destroy();
+	}
+	// 잡은 만큼은 한동안 비어 있다. 다 잡았으면 RESPAWN_T 뒤에 다시 찬다
+	if (alive < c.monsFull)
+	{
+		c.monsLeft = alive;
+		c.respawnAt = g_Time + RESPAWN_T;
+	}
+	else
+	{
+		c.monsLeft = c.monsFull;
+	}
+
+	c.loaded = false;
+	--g_ChunksLoaded;
+	PROFILE_COUNT("level1.chunk_unloads", 1);
+}
+
+static void UpdateStreaming(bool force)
+{
+	int pcx = (int)floorf(g_Player->GetX()) / CHUNK;
+	int pcy = (int)floorf(g_Player->GetY()) / CHUNK;
+	if (!force && pcx == g_StreamCX && pcy == g_StreamCY) return;
+	g_StreamCX = pcx;
+	g_StreamCY = pcy;
+
+	PROFILE_SCOPE("level1.streaming");
+	for (int cy = 0; cy < CHUNKS_Y; ++cy)
+	{
+		for (int cx = 0; cx < CHUNKS_X; ++cx)
+		{
+			int ddx = cx - pcx, ddy = cy - pcy;
+			int d = (ddx < 0 ? -ddx : ddx);
+			int e = (ddy < 0 ? -ddy : ddy);
+			if (e > d) d = e;
+			if (d <= LOAD_R) LoadChunk(cx, cy);
+			else if (d > KEEP_R) UnloadChunk(cx, cy);
+		}
+	}
+
+	// 우두머리는 빈터가 보일 만한 거리에서만 깨어 있다
+	int bcx = (int)BOSS_X / CHUNK, bcy = (int)BOSS_Y / CHUNK;
+	bool bossNear = g_Chunk[bcy][bcx].loaded;
+	if (bossNear && !World::S().bossCaught && !BossAlive()) SpawnBoss();
+	if (!bossNear)
+	{
+		const std::vector<Actor*>& mons = g_MonGroup->GetChildren();
+		for (size_t i = 0; i < mons.size(); ++i)
+		{
+			MonsterActor* m = static_cast<MonsterActor*>(mons[i]);
+			if (!m->IsDestroyed() && m->boss) m->Destroy();   // 다음에 오면 체력이 가득
+		}
+	}
+
+	char buf[64];
+	snprintf(buf, sizeof(buf), "\"cx\":%d,\"cy\":%d,\"loaded\":%d", pcx, pcy, g_ChunksLoaded);
+	Profiler::Event("level1.stream", buf);
+}
+
+// =============================================================================
+// 진입점
+// =============================================================================
+
+static bool g_Built = false;
+static int  g_Travel = -1;          // 출입구를 밟았다 — SimpleGame 이 가져간다
+static float g_GateMsgT = 0.0f;     // 고개가 막혔다는 말을 너무 자주 하지 않게
+
+static void RivalIntro()
+{
+	float rx = ARRIVE_W_X + 1.4f, ry = ARRIVE_W_Y + 0.6f;
+	if (IsSolid(rx, ry)) { rx = ARRIVE_W_X - 1.2f; ry = ARRIVE_W_Y + 1.0f; }
+	if (IsSolid(rx, ry)) { rx = ARRIVE_W_X; ry = ARRIVE_W_Y + 1.6f; }
+	g_StoryGroup->AddChild(new RivalActor(rx, ry));
+	Say(L"레오", L"견습 허가증 받았다며? 시골 식당집 꼬마가.");
+	Say(L"레오", L"이 숲 가장 안쪽, 해 뜨는 쪽 빈터에 알밤멧돼지 우두머리가 있다.",
+		L"협회 수석 견습이 누군지, 그 녀석으로 보여 주지.");
+	Say(L"리노", L"...난 재료만 있으면 돼.");
+	Say(L"레오", L"재료? 하. 요리는 이기려고 하는 거다. 먼저 간다.");
+	g_AfterDialog = AD_RIVAL_LEAVE;
+	World::S().rivalMet = true;
+}
+
+// 숲 전체를 새로 짠다 (새 게임·불러오기). 청크는 비운 채로 두고 Enter 가 올린다
+void Reset(unsigned int)
 {
 	double t0 = Profiler::NowMs();
+	g_Seed = FOREST_SEED;
+	g_Rng = FOREST_SEED;
 
-	if (seed == 0) seed = (unsigned int)time(NULL);
-	g_Seed = seed;
-	g_Rng = seed;
-
-	g_Rooms.clear();
-
-	// 씬을 통째로 새로 짠다. 그룹을 붙이는 순서가 곧 갱신 순서다
 	g_Scene.Clear();
-	g_Scene.GetRoot()->AddChild(new GroundActor());
+	GroundActor* ground = new GroundActor();
+	ground->SetDepthBias(-100000.0f);   // 바닥 레이어 안에서 지형이 맨 먼저, 청크 장식이 그 위
+	g_Scene.GetRoot()->AddChild(ground);
+	g_DecorGroup = g_Scene.CreateGroup();
 	g_PropGroup = g_Scene.CreateGroup();
 	g_PropGroup->SetActive(false);
-	for (int cy = 0; cy < CELLS_Y; ++cy)
-	{
-		for (int cx = 0; cx < CELLS_X; ++cx)
-		{
-			Actor* cell = g_Scene.CreateGroup(g_PropGroup);
-			cell->SetPosition((float)(cx * PROP_CELL), (float)(cy * PROP_CELL));
-			g_PropCell[cy][cx] = cell;
-		}
-	}
-	g_Player    = new PlayerActor();
+	g_Player = new PlayerActor();
 	g_Player->AddChild(new WeaponActor());   // 기본 무기 — 국자
 	g_Scene.GetRoot()->AddChild(g_Player);
 	g_MonGroup  = g_Scene.CreateGroup();
@@ -1025,130 +1246,116 @@ void Reset(unsigned int seed)
 	g_StoryGroup = g_Scene.CreateGroup();
 	g_TextGroup = g_Scene.CreateGroup();
 
-	for (int y = 0; y < MAP_H; ++y)
-		for (int x = 0; x < MAP_W; ++x)
-			g_Tile[y][x] = T_THICK;
-
-	SplitArea(1, 1, MAP_W - 2, MAP_H - 2, 4);
-	PlaceWaterAndFires();
+	GenerateForest();
 	RebuildSolid();
+	FloodFillAndSeal((int)ARRIVE_W_X, (int)ARRIVE_W_Y);
 
-	// 시작 지점은 첫 번째 방의 중앙
-	int sx = MAP_W / 2, sy = MAP_H / 2;
-	if (!g_Rooms.empty())
+	for (int cy = 0; cy < CHUNKS_Y; ++cy)
 	{
-		sx = g_Rooms[0].x + g_Rooms[0].w / 2;
-		sy = g_Rooms[0].y + g_Rooms[0].h / 2;
+		for (int cx = 0; cx < CHUNKS_X; ++cx)
+		{
+			Chunk& c = g_Chunk[cy][cx];
+			c.props = c.decor = 0;
+			c.loaded = false;
+			c.monsFull = c.monsLeft = ChunkMonsterCap(cx, cy);
+			c.respawnAt = 0.0f;
+		}
 	}
-	if (g_Solid[sy][sx])
-	{
-		g_Tile[sy][sx] = T_GRASS;
-		g_Solid[sy][sx] = false;
-	}
-
-	FloodFillAndSeal(sx, sy);
-
-	PlaceProps();
+	g_StreamCX = g_StreamCY = -999;
+	g_ChunksLoaded = 0;
 	for (int s = 0; s < SP_COUNT; ++s) g_MonSpawned[s] = 0;
-	SpawnMonsters();
 
-	// ---- 우두머리: 시작 방에서 가장 먼 방 한가운데 ----
-	{
-		int best = 0;
-		float bestD = -1.0f;
-		float s0x = (float)sx, s0y = (float)sy;
-		for (size_t i = 1; i < g_Rooms.size(); ++i)
-		{
-			float cx = g_Rooms[i].x + g_Rooms[i].w * 0.5f;
-			float cy = g_Rooms[i].y + g_Rooms[i].h * 0.5f;
-			float d = (cx - s0x) * (cx - s0x) + (cy - s0y) * (cy - s0y);
-			if (d > bestD && !IsSolid(cx, cy)) { bestD = d; best = (int)i; }
-		}
-		float bx = sx + 6.5f, by = sy + 6.5f;
-		if (!g_Rooms.empty())
-		{
-			bx = g_Rooms[best].x + g_Rooms[best].w * 0.5f;
-			by = g_Rooms[best].y + g_Rooms[best].h * 0.5f;
-		}
-		// 우두머리 방의 졸개는 비운다. 혼자 지키게 해야 싸움이 읽힌다
-		const std::vector<Actor*>& mons = g_MonGroup->GetChildren();
-		for (size_t i = 0; i < mons.size(); ++i)
-		{
-			float dx = mons[i]->GetX() - bx, dy = mons[i]->GetY() - by;
-			if (dx * dx + dy * dy < 16.0f) mons[i]->Destroy();
-		}
-		MonsterActor* boss = new MonsterActor(SP_BOAR, bx, by);
-		boss->boss = true;
-		boss->sizeMul = BOSS_SIZE;
-		boss->maxHp = BOSS_HP;
-		boss->hp = BOSS_HP;
-		g_MonGroup->AddChild(boss);
-		g_BossHomeX = bx;
-		g_BossHomeY = by;
-		// 출구는 우두머리 자리에서 시작 방 반대쪽으로 몇 걸음. 잡자마자 밟히지 않게
-		{
-			float dx = bx - (sx + 0.5f), dy = by - (sy + 0.5f);
-			float dl = sqrtf(dx * dx + dy * dy);
-			if (dl < 0.01f) { dx = 1.0f; dy = 0.0f; dl = 1.0f; }
-			dx /= dl; dy /= dl;
-			g_ExitX = bx; g_ExitY = by;
-			for (float k = 3.5f; k > 0.4f; k -= 0.5f)
-			{
-				if (!IsSolid(bx + dx * k, by + dy * k)) { g_ExitX = bx + dx * k; g_ExitY = by + dy * k; break; }
-			}
-		}
-	}
-
-	g_Gathered = false;
-	g_BossCaught = false;
-	g_ExitOpen = false;
-	g_Complete = false;
 	g_Lines.clear();
 	g_LineIdx = 0;
 	g_AfterDialog = AD_NONE;
+	g_Travel = -1;
+	g_SpawnX = ARRIVE_W_X;
+	g_SpawnY = ARRIVE_W_Y;
 
-	// ---- 라이벌 레오, 시작하자마자 ----
+	// 출입구 — 막혔을 때 되밀 방향은 도착 지점 쪽
 	{
-		float rx = sx + 0.5f + 1.4f, ry = sy + 0.5f + 0.6f;
-		if (IsSolid(rx, ry)) { rx = sx + 0.5f - 1.2f; ry = sy + 0.5f + 1.0f; }
-		if (IsSolid(rx, ry)) { rx = sx + 0.5f; ry = sy + 1.6f; }
-		g_StoryGroup->AddChild(new RivalActor(rx, ry));
-		Say(L"레오", L"견습 허가증 받았다며? 시골 식당집 꼬마가.");
-		Say(L"레오", L"이 숲 가장 안쪽에 알밤멧돼지 우두머리가 있다.",
-			L"협회 수석 견습이 누군지, 그 녀석으로 보여 주지.");
-		Say(L"리노", L"...난 재료만 있으면 돼. 열매랑 등심.");
-		Say(L"레오", L"재료? 하. 요리는 이기려고 하는 거다. 먼저 간다.");
-		g_AfterDialog = AD_RIVAL_LEAVE;
+		float dx = ARRIVE_W_X - GATE_W_X, dy = ARRIVE_W_Y - GATE_W_Y, l = sqrtf(dx * dx + dy * dy);
+		g_StoryGroup->AddChild(new PortalActor(GATE_W_X, GATE_W_Y, World::RG_VILLAGE, dx / l, dy / l));
+		dx = ARRIVE_N_X - GATE_N_X; dy = ARRIVE_N_Y - GATE_N_Y; l = sqrtf(dx * dx + dy * dy);
+		g_StoryGroup->AddChild(new PortalActor(GATE_N_X, GATE_N_Y, World::RG_NORTH, dx / l, dy / l));
 	}
 
-	// 플레이어 — 스탯과 경험치는 유지하지 않고 레벨마다 새로 시작한다.
-	// 스탯 초기값은 생성자가 잡는다
-	g_Player->SetPosition(sx + 0.5f, sy + 0.5f);
-
+	g_Player->SetPosition(ARRIVE_W_X, ARRIVE_W_Y);
 	g_Time = 0.0f;
 	g_Kills = 0;
 	g_StatPanel = false;
 	for (int i = 0; i < 256; ++i) g_Key[i] = false;
 
 	g_Scene.Flush();
+	g_Built = true;
 
-	int props = 0;
-	for (int cy = 0; cy < CELLS_Y; ++cy)
-		for (int cx = 0; cx < CELLS_X; ++cx)
-			props += (int)g_PropCell[cy][cx]->GetChildren().size();
-
-	printf("Level1: seed=%u rooms=%d monsters=%d props=%d actors=%d\n",
-		g_Seed, (int)g_Rooms.size(),
-		(int)g_MonGroup->GetChildren().size(), props,
-		g_Scene.CountActors());
-
-	// 맵 생성은 프레임 안에서 일어나면 (R 키) 그 프레임이 그대로 히치가 된다
 	char buf[160];
-	snprintf(buf, sizeof(buf),
-		"\"seed\":%u,\"rooms\":%d,\"monsters\":%d,\"props\":%d,\"actors\":%d,\"ms\":%.3f",
-		g_Seed, (int)g_Rooms.size(), (int)g_MonGroup->GetChildren().size(), props,
-		g_Scene.CountActors(), Profiler::NowMs() - t0);
+	snprintf(buf, sizeof(buf), "\"seed\":%u,\"map\":%d,\"chunks\":%d,\"ms\":%.3f",
+		g_Seed, MAP_W, CHUNKS_X * CHUNKS_Y, Profiler::NowMs() - t0);
 	Profiler::Event("level1.reset", buf);
+}
+
+// World 의 성장치를 플레이어에 싣는다 (들어올 때)
+static void PullProgress()
+{
+	const World::Progress& p = World::S().prog;
+	PlayerActor& pl = *g_Player;
+	pl.level = p.level < 1 ? 1 : p.level;
+	pl.xp = p.xp;
+	pl.statPoints = p.points;
+	pl.str = p.str < 1 ? 1 : p.str;
+	pl.agi = p.agi < 1 ? 1 : p.agi;
+	pl.vit = p.vit < 1 ? 1 : p.vit;
+	pl.hp = (p.hp > 0 && p.hp <= MaxHp(pl)) ? p.hp : MaxHp(pl);
+	pl.bag[IK_BERRY] = p.bag[World::IT_BERRY];
+	pl.bag[IK_MEAT]  = p.bag[World::IT_MEAT];
+	pl.bag[IK_CORE]  = p.bag[World::IT_CORE];
+}
+
+void SyncToWorld()
+{
+	if (!g_Built || !g_Player) return;
+	World::Progress& p = World::S().prog;
+	const PlayerActor& pl = *g_Player;
+	p.level = pl.level; p.xp = pl.xp; p.points = pl.statPoints;
+	p.str = pl.str; p.agi = pl.agi; p.vit = pl.vit; p.hp = pl.hp;
+	p.bag[World::IT_BERRY] = pl.bag[IK_BERRY];
+	p.bag[World::IT_MEAT]  = pl.bag[IK_MEAT];
+	p.bag[World::IT_CORE]  = pl.bag[IK_CORE];
+	World::S().posX = pl.GetX();
+	World::S().posY = pl.GetY();
+}
+
+void Enter(int entry)
+{
+	if (!g_Built) Reset(0);
+	PullProgress();
+
+	float x = ARRIVE_W_X, y = ARRIVE_W_Y;
+	if (entry == World::EN_FROM_NORTH) { x = ARRIVE_N_X; y = ARRIVE_N_Y; }
+	else if (entry == World::EN_LOAD && !IsSolid(World::S().posX, World::S().posY))
+	{
+		x = World::S().posX;
+		y = World::S().posY;
+	}
+	g_Player->SetPosition(x, y);
+	g_Player->attackTimer = -1.0f;
+	g_SpawnX = (entry == World::EN_FROM_NORTH) ? ARRIVE_N_X : ARRIVE_W_X;
+	g_SpawnY = (entry == World::EN_FROM_NORTH) ? ARRIVE_N_Y : ARRIVE_W_Y;
+	for (int i = 0; i < 256; ++i) g_Key[i] = false;
+	g_Travel = -1;
+	g_StatPanel = false;
+
+	UpdateStreaming(true);
+	if (!World::S().rivalMet && World::S().licensed) RivalIntro();
+	g_Scene.Flush();
+}
+
+int TakeTravel()
+{
+	int t = g_Travel;
+	g_Travel = -1;
+	return t;
 }
 
 void Init(Renderer* renderer, int screenW, int screenH)
@@ -1187,7 +1394,7 @@ MonsterActor::MonsterActor(int species_, float x, float y)
 	hurtFlash(0.0f), knockX(0.0f), knockY(0.0f),
 	state(MS_WANDER), stateT(0.0f), chargeX(0.0f), chargeY(0.0f),
 	atkCd(RandF() * 0.8f),
-	boss(false), sizeMul(1.0f), maxHp(g_Species[species_].maxHp)
+	boss(false), sizeMul(1.0f), maxHp(g_Species[species_].maxHp), home(-1)
 {
 	static const ActorProfile prof = SceneGraph::RegisterActorProfile("monster");
 	SetProfile(prof);
@@ -1223,10 +1430,10 @@ RivalActor::RivalActor(float x, float y)
 	SetBounds(60.0f, 60.0f, 120.0f, 20.0f);
 }
 
-ExitActor::ExitActor(float x, float y)
-	: t(0.0f)
+PortalActor::PortalActor(float x, float y, int dest_, float pushX_, float pushY_)
+	: t(0.0f), dest(dest_), pushX(pushX_), pushY(pushY_)
 {
-	static const ActorProfile prof = SceneGraph::RegisterActorProfile("exit");
+	static const ActorProfile prof = SceneGraph::RegisterActorProfile("portal");
 	SetProfile(prof);
 	SetPosition(x, y);
 	SetBounds(90.0f, 90.0f, 160.0f, 40.0f);
@@ -1306,7 +1513,8 @@ static void DropLoot(const MonsterActor& m)
 // 우두머리를 잡았다 — 미식핵 셋, 레오가 다시 나타나고, 둥지에서 쪽지가 나온다
 static void OnBossCaught(const MonsterActor& m)
 {
-	g_BossCaught = true;
+	World::S().bossCaught = true;
+	World::S().noteFound = true;
 	for (int i = 0; i < 3; ++i)
 	{
 		float a = i * 2.094f;
@@ -1330,6 +1538,10 @@ static void OnBossCaught(const MonsterActor& m)
 	Say(L"레오", L"이상한 녀석. ...이상하게, 그 말이 안 잊히겠군.");
 	Say(0, L"우두머리가 지키던 덤불 속에 낡은 쪽지가 끼어 있었다.",
 		L"「북부 숲의 오스카에게. — 엘레나」  어머니의 글씨다.");
+	Say(0, L"북부 숲은 이 숲 북쪽 고개 너머다.",
+		World::S().prog.level < World::NORTH_MIN_LEVEL
+			? L"고개는 몹시 춥다고 한다. 미식종을 더 먹어 몸을 단련해야 넘을 수 있다 (레벨 4)."
+			: L"지금 몸이면 고개의 추위도 견딜 만하다.");
 	g_AfterDialog = AD_RIVAL_LEAVE;
 }
 
@@ -1417,11 +1629,7 @@ static void HurtPlayer(int amount)
 		// 사망 — 경험치는 유지하고 시작 지점에서 부활한다.
 		// 경험치 쌓기가 목적인 레벨이라 사망 페널티는 두지 않는다.
 		p.hp = MaxHp(p);
-		if (!g_Rooms.empty())
-		{
-			p.SetPosition(g_Rooms[0].x + g_Rooms[0].w * 0.5f,
-				g_Rooms[0].y + g_Rooms[0].h * 0.5f);
-		}
+		p.SetPosition(g_SpawnX, g_SpawnY);
 		AddText(p.GetX(), p.GetY(), L"쓰러졌다", Col(1.0f, 0.6f, 0.5f));
 	}
 }
@@ -1516,27 +1724,12 @@ void PlayerActor::OnUpdate(float dt)
 		walkPhase += dt * 1.6f;
 	}
 
-	// 모닥불 근처에서는 체력이 천천히 찬다. 회복 반경(2.5 타일)이 셀보다
-	// 작으므로 주변 3x3 셀만 보면 된다
-	int pcx = CellIndex(GetX(), CELLS_X);
-	int pcy = CellIndex(GetY(), CELLS_Y);
+	// 모닥불 근처에서는 체력이 천천히 찬다 (모닥불은 숲에 넷, 위치가 고정)
 	bool nearFire = false;
-	for (int cy = pcy - 1; cy <= pcy + 1 && !nearFire; ++cy)
+	for (int i = 0; i < FIRE_COUNT; ++i)
 	{
-		for (int cx = pcx - 1; cx <= pcx + 1 && !nearFire; ++cx)
-		{
-			if (cx < 0 || cy < 0 || cx >= CELLS_X || cy >= CELLS_Y) continue;
-			const Actor* cell = g_PropCell[cy][cx];
-			const std::vector<Actor*>& props = cell->GetChildren();
-			for (size_t i = 0; i < props.size(); ++i)
-			{
-				const PropActor* pr = static_cast<const PropActor*>(props[i]);
-				if (pr->type != PROP_FIRE) continue;
-				float dx = cell->GetX() + pr->GetX() - GetX();
-				float dy = cell->GetY() + pr->GetY() - GetY();
-				if (dx * dx + dy * dy < 6.0f) { nearFire = true; break; }
-			}
-		}
+		float dx = FIRES[i][0] - GetX(), dy = FIRES[i][1] - GetY();
+		if (dx * dx + dy * dy < 6.0f) { nearFire = true; break; }
 	}
 	if (nearFire)
 	{
@@ -1902,11 +2095,27 @@ void RivalActor::OnUpdate(float dt)
 	if (leaveT > 2.4f) Destroy();
 }
 
-void ExitActor::OnUpdate(float dt)
+void PortalActor::OnUpdate(float dt)
 {
 	t += dt;
 	float dx = g_Player->GetX() - GetX(), dy = g_Player->GetY() - GetY();
-	if (dx * dx + dy * dy < 0.9f * 0.9f && !DialogOpen()) g_Complete = true;
+	if (dx * dx + dy * dy > 1.1f * 1.1f || DialogOpen() || g_Travel >= 0) return;
+
+	// 북부 고개 — "이건 아직 무리다"를 레벨 제한 문구 대신 추위로 알린다
+	if (dest == World::RG_NORTH && g_Player->level < World::NORTH_MIN_LEVEL)
+	{
+		g_Player->SetPosition(g_Player->GetX() + pushX * 0.9f, g_Player->GetY() + pushY * 0.9f);
+		if (g_Time - g_GateMsgT > 4.0f)
+		{
+			g_GateMsgT = g_Time;
+			static wchar_t need[96];
+			swprintf_s(need, 96, L"미식종을 더 잡아먹고 몸을 단련하자. (레벨 %d 필요 — 지금 %d)",
+				World::NORTH_MIN_LEVEL, g_Player->level);
+			Say(0, L"고개에서 칼바람이 몰아친다. 몸이 버티지 못한다.", need);
+		}
+		return;
+	}
+	g_Travel = dest;
 }
 
 void CatchFxActor::OnUpdate(float dt)
@@ -1931,24 +2140,14 @@ void Update(float dt)
 
 	g_Time += dt;
 	// 대사 중에는 세계가 멈춘다 (튜토리얼과 같은 규칙)
-	if (!DialogOpen()) g_Scene.Update(dt);
-
-	// ---- 2막 목표 ----
-	if (!g_Gathered && g_Player->bag[IK_BERRY] >= GOAL_BERRY && g_Player->bag[IK_MEAT] >= GOAL_MEAT)
+	if (!DialogOpen())
 	{
-		g_Gathered = true;
-		if (!g_BossCaught)
-		{
-			Say(0, L"여정에 쓸 재료는 넉넉하다.",
-				L"그런데 숲 안쪽에서 낮은 울음소리가 들린다. 레오가 말한 우두머리다.");
-		}
+		// 청크를 먼저 올리고 내린다 — 갱신 끝의 Flush 가 같은 프레임에 반영한다
+		UpdateStreaming(false);
+		g_Scene.Update(dt);
+		World::S().playTime += dt;
 	}
-	if (g_Gathered && g_BossCaught && !g_ExitOpen && !DialogOpen())
-	{
-		g_ExitOpen = true;
-		g_StoryGroup->AddChild(new ExitActor(g_ExitX, g_ExitY));
-		Say(0, L"쪽지가 가리키는 곳은 북쪽. 사냥터 끝에 북쪽으로 난 길이 보인다.");
-	}
+	PROFILE_GAUGE("level1.chunks_loaded", g_ChunksLoaded);
 
 	PROFILE_GAUGE("level1.monsters_alive", g_MonGroup->GetChildren().size());
 	PROFILE_GAUGE("level1.drops", g_DropGroup->GetChildren().size());
@@ -1975,8 +2174,8 @@ static void AdvanceDialog()
 		if (r)
 		{
 			// 우두머리 쪽으로 (처음), 또는 아무 데로나 (나중) 걸어 나간다
-			float dx = g_BossHomeX - r->GetX(), dy = g_BossHomeY - r->GetY();
-			if (g_BossCaught) { dx = r->GetX() - g_Player->GetX(); dy = r->GetY() - g_Player->GetY(); }
+			float dx = BOSS_X - r->GetX(), dy = BOSS_Y - r->GetY();
+			if (World::S().bossCaught) { dx = r->GetX() - g_Player->GetX(); dy = r->GetY() - g_Player->GetY(); }
 			float l = sqrtf(dx * dx + dy * dy);
 			if (l < 0.01f) { dx = 1.0f; dy = 0.0f; l = 1.0f; }
 			r->leaveX = dx / l;
@@ -1985,11 +2184,6 @@ static void AdvanceDialog()
 		}
 	}
 	g_AfterDialog = AD_NONE;
-}
-
-bool IsComplete()
-{
-	return g_Complete;
 }
 
 void KeyPressed(unsigned char key)
@@ -2107,11 +2301,8 @@ GroundActor::GroundActor()
 		TILE_H, (MAP_W + MAP_H) * TILE_H * 0.5f + TILE_H);
 }
 
-void GroundActor::Bake(const RenderContext& rc)
+void GroundActor::Bake(const RenderContext&)
 {
-	double t0 = Profiler::NowMs();
-
-	// ---- 바닥 -----------------------------------------------------------------
 	m_Terrain.SetTiles(&g_Tile[0][0], MAP_W, MAP_H);
 	m_Terrain.SetTypeCount(TERRAIN_TYPES);
 	m_Terrain.SetTypeColor(T_THICK, C_THICK);
@@ -2121,23 +2312,47 @@ void GroundActor::Bake(const RenderContext& rc)
 	m_Terrain.SetTypeColor(T_EMBER, C_EMBER);
 	m_Terrain.SetWaterType(T_WATER);
 	m_Terrain.SetShape(TERRAIN_WARP, TERRAIN_SHARP);
+	m_Baked = true;
+}
 
-	// ---- 장식 -----------------------------------------------------------------
-	// 자리는 예전처럼 타일 해시로 정하되, 곡선 경계를 따라 실제로 그 지형인
-	// 곳에만 심는다. 안 그러면 경계가 휘어 들어간 물 위에 잡초가 뜬다.
+void GroundActor::OnRender(const RenderContext& rc, float, float)
+{
+	if (!m_Baked) Bake(rc);
+	R->DrawTerrain(m_Terrain, rc.offX, rc.offY, TILE_W, TILE_H);
+}
+
+ChunkDecorActor::ChunkDecorActor(int cx, int cy)
+	: m_CX(cx), m_CY(cy), m_Baked(false)
+{
+	static const ActorProfile prof = SceneGraph::RegisterActorProfile("chunk_decor");
+	SetProfile(prof);
+	SetLayer(LAYER_GROUND);
+	// 앵커 = 청크 위 꼭짓점 (cx*16, cy*16). 청크 마름모의 외접 사각형
+	SetPosition((float)(cx * CHUNK), (float)(cy * CHUNK));
+	const float half = CHUNK * TILE_W * 0.5f;
+	SetBounds(half + TILE_W, half + TILE_W, TILE_H, CHUNK * TILE_H + TILE_H);
+}
+
+void ChunkDecorActor::Bake(const RenderContext& rc)
+{
+	double t0 = Profiler::NowMs();
+
+	// 자리는 타일 해시로 정하되, 곡선 경계를 따라 실제로 그 지형인 곳에만
+	// 심는다. 안 그러면 경계가 휘어 들어간 물 위에 잡초가 뜬다.
 	const float hw = TILE_W * 0.5f;
 	const float hh = TILE_H * 0.5f;
-	int planted = 0, skipped = 0;
+	int planted = 0;
 
 	R->BeginRecord(&m_Decor);
 
-	for (int y = 0; y < MAP_H; ++y)
+	for (int y = m_CY * CHUNK; y < (m_CY + 1) * CHUNK; ++y)
 	{
-		for (int x = 0; x < MAP_W; ++x)
+		for (int x = m_CX * CHUNK; x < (m_CX + 1) * CHUNK; ++x)
 		{
 			unsigned char t = g_Tile[y][x];
 			if (t != T_GRASS && t != T_TRAIL) continue;
 
+			// 월드 원점 기준으로 기록하고, 그릴 때 카메라 오프셋만 더한다
 			float sx, sy;
 			rc.Project((float)x + 0.5f, (float)y + 0.5f, 0.0f, &sx, &sy);
 
@@ -2154,7 +2369,7 @@ void GroundActor::Bake(const RenderContext& rc)
 					// 화면 오프셋 -> 월드 오프셋 (밑동 기준)
 					float wx = x + 0.5f + (ox / hw + oy / hh) * 0.5f;
 					float wy = y + 0.5f + (oy / hh - ox / hw) * 0.5f;
-					if (TerrainTypeAt(wx, wy) != T_GRASS) { ++skipped; continue; }
+					if (TerrainTypeAt(wx, wy) != T_GRASS) continue;
 
 					float th = 7.0f + Hash(x * 5 + k, y * 3 + k) * 6.0f;
 					Col tuft = Shade(C_GRASS, 1.10f + Hash(x + k, y + k) * 0.30f);
@@ -2172,7 +2387,7 @@ void GroundActor::Bake(const RenderContext& rc)
 
 					float wx = x + 0.5f + (ox / hw + oy / hh) * 0.5f;
 					float wy = y + 0.5f + (oy / hh - ox / hw) * 0.5f;
-					if (TerrainTypeAt(wx, wy) != T_TRAIL) { ++skipped; continue; }
+					if (TerrainTypeAt(wx, wy) != T_TRAIL) continue;
 
 					R->DrawEllipse(sx + ox, sy + oy, 7.0f + k * 3.0f, 4.0f,
 						Shade(C_TRAIL, 0.84f));
@@ -2185,17 +2400,14 @@ void GroundActor::Bake(const RenderContext& rc)
 	R->EndRecord();
 	m_Baked = true;
 
-	char buf[128];
-	snprintf(buf, sizeof(buf), "\"decor\":%d,\"decor_skipped\":%d,\"ms\":%.3f",
-		planted, skipped, Profiler::NowMs() - t0);
-	Profiler::Event("level1.ground_bake", buf);
+	PROFILE_COUNT("level1.chunk_decor_bakes", 1);
+	PROFILE_SAMPLE("level1.chunk_decor_ms", Profiler::NowMs() - t0);
+	PROFILE_COUNT("level1.chunk_decor_instances", planted);
 }
 
-void GroundActor::OnRender(const RenderContext& rc, float, float)
+void ChunkDecorActor::OnRender(const RenderContext& rc, float, float)
 {
 	if (!m_Baked) Bake(rc);
-
-	R->DrawTerrain(m_Terrain, rc.offX, rc.offY, TILE_W, TILE_H);
 	R->DrawStatic(m_Decor, rc.offX, rc.offY);
 }
 
@@ -2934,9 +3146,9 @@ void RivalActor::OnRender(const RenderContext&, float sx, float sy)
 	R->ClearAnchor();
 }
 
-void ExitActor::OnRender(const RenderContext&, float sx, float sy)
+void PortalActor::OnRender(const RenderContext&, float sx, float sy)
 {
-	// 땅에 빛나는 고리 + 이정표. 쪽지가 가리킨 북쪽 길
+	// 땅에 빛나는 고리 + 이정표. 북쪽 고개는 차가운 빛, 마을 길은 따뜻한 빛
 	float pulse = 0.5f + 0.5f * sinf(t * 3.0f);
 	R->DrawEllipse(sx, sy, 110.0f + pulse * 14.0f, 52.0f + pulse * 7.0f,
 		Fade(Col(1.0f, 0.86f, 0.50f), 0.16f + pulse * 0.10f));
@@ -3052,32 +3264,28 @@ static void DrawUI()
 		R->DrawLabel(48.0f, H -  90.0f, L"ESC        일시정지",  Fade(UI_TEXT, a), FONT_SMALL);
 	}
 
-	// ---- 2막 목표 ------------------------------------------------------------
+	// ---- 지금의 큰 목표 (World) + 지역 이름 ----------------------------------
 	{
+		const wchar_t* obj = World::MainObjective();
 		float oy = 140.0f;
-		DrawPanel(176.0f, oy + 30.0f, 320.0f, g_ExitOpen ? 44.0f : 74.0f, 0.62f);
-		R->DrawRect(22.0f, oy + 30.0f, 4.0f, g_ExitOpen ? 26.0f : 56.0f, UI_GOLD, 0.5f);
-		if (g_ExitOpen)
+		R->DrawLabel(W - 170.0f, 30.0f, World::RegionName(World::RG_FOREST), Fade(UI_TEXT, 0.85f), FONT_BODY);
+		R->DrawLabel(W - 170.0f, 60.0f, L"M  지도", Fade(UI_DIM, 0.8f), FONT_SMALL);
+		if (obj)
 		{
-			R->DrawLabel(36.0f, oy + 20.0f, L"북쪽 길로 — 쪽지가 가리킨 곳", UI_GOLD, FONT_SMALL);
-		}
-		else
-		{
-			swprintf_s(buf, 128, L"재료   열매 %d/%d   등심 %d/%d",
-				g_Player->bag[IK_BERRY] < GOAL_BERRY ? g_Player->bag[IK_BERRY] : GOAL_BERRY, GOAL_BERRY,
-				g_Player->bag[IK_MEAT] < GOAL_MEAT ? g_Player->bag[IK_MEAT] : GOAL_MEAT, GOAL_MEAT);
-			R->DrawLabel(36.0f, oy + 6.0f, buf, g_Gathered ? UI_DIM : UI_TEXT, FONT_SMALL);
-			R->DrawLabel(36.0f, oy + 32.0f, g_BossCaught ? L"우두머리 알밤멧돼지   포획" :
-				L"숲 가장 안쪽의 우두머리 알밤멧돼지", g_BossCaught ? UI_DIM : UI_TEXT, FONT_SMALL);
+			int tw = R->LabelWidth(obj, FONT_SMALL);
+			if (tw < 290) tw = 290;
+			DrawPanel(26.0f + (tw + 30.0f) * 0.5f, oy + 22.0f, tw + 30.0f, 40.0f, 0.62f);
+			R->DrawRect(22.0f, oy + 22.0f, 4.0f, 24.0f, UI_GOLD, 0.5f);
+			R->DrawLabel(36.0f, oy + 12.0f, obj, UI_TEXT, FONT_SMALL);
 		}
 	}
 
 	// ---- 길잡이 — 목표 쪽을 가리키는 화살표 (플레이어 발치) ----------------
-	if (!DialogOpen() && (g_ExitOpen || (!g_BossCaught && g_Gathered)))
+	if (!DialogOpen() && World::S().licensed && !World::S().hermitTold)
 	{
-		float tx = g_ExitOpen ? g_ExitX : g_BossHomeX;
-		float ty = g_ExitOpen ? g_ExitY : g_BossHomeY;
-		if (!g_ExitOpen)
+		float tx = World::S().bossCaught ? GATE_N_X : BOSS_X;
+		float ty = World::S().bossCaught ? GATE_N_Y : BOSS_Y;
+		if (!World::S().bossCaught)
 		{
 			// 우두머리는 움직이므로 살아 있는 위치를 따라간다
 			const std::vector<Actor*>& mons = g_MonGroup->GetChildren();
